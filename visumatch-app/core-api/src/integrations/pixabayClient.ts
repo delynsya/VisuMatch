@@ -2,6 +2,7 @@ import axios from 'axios';
 import { prisma } from '../utils/prisma.js';
 import { decrypt } from '../utils/crypto.js';
 import { ExternalSearchProvider, BRollSearchResult } from './pexelsClient.js';
+import { AppError } from '../utils/errors.js';
 
 export class PixabayClient implements ExternalSearchProvider {
   async getActiveApiKey(): Promise<string | null> {
@@ -13,14 +14,30 @@ export class PixabayClient implements ExternalSearchProvider {
     });
 
     if (!configRow) return null;
-    try {
-      return decrypt(configRow.api_key);
-    } catch {
-      return configRow.api_key;
+    
+    // Check if ciphertext appears to be encrypted (iv:tag:data)
+    const isEncryptedFormat = configRow.api_key.includes(':') && configRow.api_key.split(':').length === 3;
+    if (isEncryptedFormat) {
+      try {
+        return decrypt(configRow.api_key);
+      } catch (err) {
+        throw new AppError(400, 'INVALID_API_KEY_DECRYPTION', 'API key tidak dapat dibaca, masukkan ulang di panel Admin');
+      }
     }
+
+    // If not stored in iv:tag:data format, return directly (e.g. plaintext in test/mock)
+    return configRow.api_key;
   }
 
   async search(query: string, page = 1, perPage = 12, orientation = 'landscape'): Promise<BRollSearchResult[]> {
+    const trimmedQuery = (query || '').trim().slice(0, 100);
+    if (!trimmedQuery) {
+      return [];
+    }
+
+    const validatedPage = Math.max(1, Math.floor(Number(page) || 1));
+    const validatedPerPage = Math.min(200, Math.max(3, Math.floor(Number(perPage) || 12)));
+
     const apiKey = await this.getActiveApiKey();
     if (!apiKey) {
       throw new Error('EXTERNAL_PROVIDER_NOT_CONFIGURED');
@@ -30,9 +47,9 @@ export class PixabayClient implements ExternalSearchProvider {
       const response = await axios.get('https://pixabay.com/api/videos/', {
         params: {
           key: apiKey,
-          q: query,
-          page,
-          per_page: perPage,
+          q: trimmedQuery,
+          page: validatedPage,
+          per_page: validatedPerPage,
           safesearch: 'true',
         },
         timeout: 10000,
@@ -62,9 +79,41 @@ export class PixabayClient implements ExternalSearchProvider {
         };
       });
     } catch (err: any) {
-      if (err.response?.status === 429) {
-        throw new Error('PIXABAY_RATE_LIMIT_EXCEEDED: Pixabay rate limit exceeded (100 requests per 60 seconds). Please try again later.');
+      if (err instanceof AppError) {
+        throw err;
       }
+
+      if (err.response) {
+        const status = err.response.status;
+        let responseData = err.response.data;
+        if (typeof responseData === 'object') {
+          try {
+            responseData = JSON.stringify(responseData);
+          } catch {
+            responseData = String(responseData);
+          }
+        }
+        console.error(`[Pixabay Error] HTTP Status: ${status}, Message: ${responseData}`);
+
+        if (status === 400) {
+          const rawMsg = typeof responseData === 'string' ? responseData.toLowerCase() : '';
+          if (rawMsg.includes('key') || rawMsg.includes('invalid') || rawMsg.includes('auth')) {
+            throw new AppError(400, 'PIXABAY_INVALID_API_KEY', 'Pixabay API key tidak valid atau tidak terautentikasi');
+          }
+          throw new AppError(400, 'PIXABAY_BAD_REQUEST', 'Parameter pencarian Pixabay tidak valid');
+        }
+
+        if (status === 401 || status === 403) {
+          throw new AppError(status, 'PIXABAY_INVALID_API_KEY', 'Pixabay API key tidak valid atau tidak diizinkan');
+        }
+
+        if (status === 429) {
+          throw new AppError(429, 'PIXABAY_RATE_LIMIT_EXCEEDED', 'Batas permintaan Pixabay terlampaui (100 requests per 60 seconds). Silakan coba lagi nanti.');
+        }
+
+        throw new AppError(status >= 500 ? 502 : status, 'PIXABAY_ERROR', `Pixabay error: ${responseData || 'Unknown error'}`);
+      }
+
       throw err;
     }
   }

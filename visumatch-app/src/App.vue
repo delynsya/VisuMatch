@@ -7,58 +7,44 @@ import { toastState, removeToast } from './toast'
 
 const route = useRoute()
 
-// Sembunyikan Footer di halaman Workspace dan Admin
+// Sembunyikan Footer di halaman Workspace dan Admin untuk efisiensi ruang kerja
 const hideFooter = computed(() => {
   return ['workspace', 'workspace-detail', 'admin'].includes(route.name)
 })
 </script>
 
 <template>
-  <div class="min-h-screen bg-transparent flex flex-col font-sans text-gray-300 selection:bg-purple-500/30">
+  <div class="min-h-screen bg-well flex flex-col font-sans text-ink">
     <Navbar />
     
     <!-- Global Toast Container -->
-    <div class="fixed top-4 right-4 z-[9999] flex flex-col gap-2 max-w-sm pointer-events-none">
+    <div class="fixed top-5 right-5 z-[9999] flex flex-col gap-2.5 max-w-md pointer-events-none">
       <div
         v-for="toast in toastState.items"
         :key="toast.id"
-        class="pointer-events-auto px-4 py-3 rounded-lg shadow-lg text-sm flex items-start justify-between gap-3 border transition-all duration-300"
+        class="pointer-events-auto px-4 py-3 rounded-sm text-sm border flex items-start justify-between gap-4 bg-bay shadow-none"
         :class="{
-          'bg-red-950/90 border-red-500 text-red-200': toast.type === 'error',
-          'bg-emerald-950/90 border-emerald-500 text-emerald-200': toast.type === 'success',
-          'bg-blue-950/90 border-blue-500 text-blue-200': toast.type === 'info',
+          'border-signal text-ink': toast.type === 'error',
+          'border-moss text-ink': toast.type === 'success',
+          'border-edge text-ink': toast.type === 'info',
         }"
       >
-        <span class="break-words">{{ toast.message }}</span>
+        <span class="break-words leading-relaxed">{{ toast.message }}</span>
         <button
           @click="removeToast(toast.id)"
-          class="text-xs opacity-70 hover:opacity-100 font-bold ml-2 cursor-pointer"
+          type="button"
+          aria-label="Tutup notifikasi"
+          class="text-mist hover:text-ink text-sm font-mono ml-2 h-[24px] w-[24px] flex items-center justify-center cursor-pointer"
         >
           ✕
         </button>
       </div>
     </div>
 
-    <main class="flex-grow flex flex-col relative">
-      <router-view v-slot="{ Component }">
-        <transition name="fade" mode="out-in">
-          <component :is="Component" :key="route.path" />
-        </transition>
-      </router-view>
+    <main class="flex-grow flex flex-col relative bg-well">
+      <router-view />
     </main>
 
     <Footer v-if="!hideFooter" />
   </div>
 </template>
-
-<style>
-/* Animasi Transisi Halus antar Halaman */
-.fade-enter-active,
-.fade-leave-active {
-  transition: opacity 0.25s ease-in-out;
-}
-.fade-enter-from,
-.fade-leave-to {
-  opacity: 0;
-}
-</style>

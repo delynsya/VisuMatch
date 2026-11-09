@@ -131,6 +131,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ project_name: projectName, resolution }),
     }),
+  updateProjectName: (id, projectName) =>
+    apiRequest(`/projects/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ project_name: projectName }),
+    }),
   deleteProject: (id) =>
     apiRequest(`/projects/${id}`, {
       method: 'DELETE',

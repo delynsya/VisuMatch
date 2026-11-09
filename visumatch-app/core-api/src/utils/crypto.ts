@@ -5,12 +5,21 @@ const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 16;
 const TAG_LENGTH = 16;
 
+function getEncryptionKeyBuffer(): Buffer {
+  let keyHex = config.encryptionKey;
+  if (!keyHex || keyHex.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(keyHex)) {
+    // If not a 64-char valid hex, derive a 32-byte key via sha256
+    return crypto.createHash('sha256').update(keyHex || 'visumatch-default-encryption-key-32').digest();
+  }
+  return Buffer.from(keyHex, 'hex');
+}
+
 /**
  * Encrypts plaintext using AES-256-GCM.
  * Output format: iv:authTag:encryptedHex
  */
 export function encrypt(text: string): string {
-  const key = Buffer.from(config.encryptionKey, 'hex');
+  const key = getEncryptionKeyBuffer();
   const iv = crypto.randomBytes(IV_LENGTH);
   const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
 
@@ -32,7 +41,7 @@ export function decrypt(cipherText: string): string {
   }
 
   const [ivHex, tagHex, encryptedHex] = parts;
-  const key = Buffer.from(config.encryptionKey, 'hex');
+  const key = getEncryptionKeyBuffer();
   const iv = Buffer.from(ivHex, 'hex');
   const tag = Buffer.from(tagHex, 'hex');
 

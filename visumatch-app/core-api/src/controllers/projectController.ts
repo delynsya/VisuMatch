@@ -4,7 +4,7 @@ import path from 'path';
 import { prisma } from '../utils/prisma.js';
 import { config } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
-import { createProjectSchema, updateAISettingsSchema } from '../schemas/index.js';
+import { createProjectSchema, updateProjectSchema, updateAISettingsSchema } from '../schemas/index.js';
 
 export async function createProjectHandler(request: FastifyRequest, reply: FastifyReply) {
   const parseResult = createProjectSchema.safeParse(request.body);
@@ -109,6 +109,36 @@ export async function getProjectDetailHandler(request: FastifyRequest, reply: Fa
       media_aroll: mediaWithStream,
     },
   });
+}
+
+export async function updateProjectHandler(request: FastifyRequest, reply: FastifyReply) {
+  const { id } = request.params as { id: string };
+  const projectId = parseInt(id, 10);
+
+  const parseResult = updateProjectSchema.safeParse(request.body);
+  if (!parseResult.success) {
+    throw parseResult.error;
+  }
+
+  const { project_name } = parseResult.data;
+
+  const project = await prisma.projects.findUnique({
+    where: { project_id: projectId },
+  });
+
+  if (!project) {
+    throw new AppError(404, 'PROJECT_NOT_FOUND', 'Project not found');
+  }
+
+  const updatedProject = await prisma.projects.update({
+    where: { project_id: projectId },
+    data: {
+      project_name,
+      updated_at: new Date(),
+    },
+  });
+
+  return reply.send({ project: updatedProject });
 }
 
 export async function deleteProjectHandler(request: FastifyRequest, reply: FastifyReply) {

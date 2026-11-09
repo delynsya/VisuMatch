@@ -1,29 +1,74 @@
-@import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;700&display=swap');
+@import "@fontsource/public-sans/400.css";
+@import "@fontsource/public-sans/500.css";
+@import "@fontsource/public-sans/600.css";
+@import "@fontsource/barlow-semi-condensed/500.css";
+@import "@fontsource/barlow-semi-condensed/600.css";
+@import "@fontsource/barlow-semi-condensed/700.css";
 @import "tailwindcss";
 
 @theme {
-  --font-sans: 'Poppins', sans-serif;
+  --color-bay: #2A2D31;
+  --color-well: #222529;
+  --color-edge: #3C4046;
+  --color-ink: #E7E9EB;
+  --color-mist: #9AA0A6;
+  --color-teal-tape: #3F8A8C;
+  --color-ochre: #C9973A;
+  --color-moss: #6B8F5A;
+  --color-signal: #FF5A3C;
 
-  /* Latar Belakang Utama */
-  --color-gray-950: #080B18;
-  --color-gray-900: #12182b;
+  --font-sans: 'Public Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'Barlow Semi Condensed', ui-monospace, SFMono-Regular, monospace;
+  --font-barlow: 'Barlow Semi Condensed', sans-serif;
 
-  /* Warna Tombol & Aksen (Ungu) */
-  --color-purple-600: #7561F5;
-  --color-purple-400: #9385FF;
-  --color-purple-700: #5d4cd6;
+  --text-xs: 12px;
+  --text-sm: 14px;
+  --text-base: 16px;
+  --text-lg: 18px;
+  --text-xl: 20px;
+  --text-2xl: 22px;
+  --text-3xl: 32px;
+  --text-4xl: clamp(48px, 6vw, 80px);
 
-  /* Warna Hijau (Akurasi AI & Status API) */
-  --color-emerald-400: #6DE3C1;
-  --color-emerald-500: #5abda0; /* Sedikit lebih gelap untuk border transparan */
-  --color-green-400: #6DE3C1;
-  --color-green-500: #5abda0;
+  --radius-clip: 2px;
+  --radius-sm: 4px;
+  --radius-md: 4px;
+  --radius-lg: 4px;
+}
 
-  --radius-lg: 10px;
+:root {
+  color-scheme: dark;
 }
 
 body {
-  background: radial-gradient(circle at 50% 0%, #17153b 0%, #0b1020 60%, #070a14 100%) fixed;
-  color: #e2e8f0;
+  background-color: var(--color-well);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
   min-height: 100vh;
+  margin: 0;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Numerik tabular untuk timecode & angka */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Aksesibilitas fokus keyboard */
+:focus-visible {
+  outline: 2px solid var(--color-signal);
+  outline-offset: 1px;
+}
+
+/* Hormati preferensi gerakan pengguna */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

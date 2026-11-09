@@ -29,11 +29,15 @@ export class PexelsClient implements ExternalSearchProvider {
     });
 
     if (!configRow) return null;
-    try {
-      return decrypt(configRow.api_key);
-    } catch {
-      return configRow.api_key; // fallback if stored unencrypted in mock
+    const isEncryptedFormat = configRow.api_key.includes(':') && configRow.api_key.split(':').length === 3;
+    if (isEncryptedFormat) {
+      try {
+        return decrypt(configRow.api_key);
+      } catch {
+        throw new Error('API key tidak dapat dibaca, masukkan ulang di panel Admin');
+      }
     }
+    return configRow.api_key;
   }
 
   async search(query: string, page = 1, perPage = 12, orientation = 'landscape'): Promise<BRollSearchResult[]> {

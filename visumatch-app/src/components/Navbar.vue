@@ -1,7 +1,8 @@
 <script setup>
 import { ref, computed } from 'vue'
 import { useRouter, RouterLink } from 'vue-router'
-import logoImage from '../assets/Logo.png' 
+import { Zap, X } from 'lucide-vue-next'
+import logoImage from '../assets/Logo.png'
 import { useAuth } from '../stores/auth'
 
 const router = useRouter()
@@ -13,12 +14,7 @@ const isAppMode = computed(() => {
 
 const showUpgradeModal = ref(false)
 
-const userInitials = computed(() => {
-  const name = auth.username.value || 'User'
-  return name.slice(0, 2).toUpperCase()
-})
-
-// Logo destination dynamic per role
+// Tujuan logo berdasarkan status dan peran
 const logoDestination = computed(() => {
   if (!auth.isAuthenticated.value) return '/'
   return auth.isAdmin.value ? '/admin' : '/dashboard'
@@ -31,164 +27,170 @@ const handleLogout = () => {
 </script>
 
 <template>
-  <nav class="bg-gray-900/90 backdrop-blur-md border-b border-gray-800 sticky top-0 z-50">
-    <div class="w-full flex justify-between items-center px-6 py-4">
+  <header class="bg-bay border-b border-edge sticky top-0 z-50 h-[72px] select-none">
+    <div class="w-full px-4 sm:px-6 h-full flex items-center justify-between gap-2 overflow-x-auto">
       
-      <!-- ============================================== -->
-      <!-- BAGIAN KIRI: Logo (Sesuai Role)                 -->
-      <!-- ============================================== -->
-      <RouterLink :to="logoDestination" class="flex items-center gap-3">
-        <img :src="logoImage" alt="Logo VisuMatch" class="h-10 w-auto rounded-full object-cover" />
-      </RouterLink>
+      <!-- SISI KIRI: Logo apa adanya (tinggi 42px), tanpa teks tambahan karena Logo.png sudah memuat nama VisuMatch -->
+      <div class="flex items-center flex-shrink-0">
+        <RouterLink 
+          :to="logoDestination" 
+          class="flex items-center py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal rounded-sm"
+          aria-label="Beranda VisuMatch"
+        >
+          <img 
+            :src="logoImage" 
+            alt="VisuMatch" 
+            class="h-8 sm:h-[42px] w-auto block" 
+          />
+        </RouterLink>
+      </div>
 
-      <!-- ============================================== -->
-      <!-- BAGIAN KANAN: Menu                             -->
-      <!-- ============================================== -->
-      
-      <!-- Tampilan Mode Aplikasi (Sudah Login) -->
-      <div v-if="isAppMode" class="flex items-center gap-3 sm:gap-4">
+      <!-- SISI KANAN: Menu & Kontrol Akun -->
+      <!-- Mode Aplikasi (Sudah Login) -->
+      <nav v-if="isAppMode" class="flex items-center gap-2 sm:gap-5 text-sm sm:text-base flex-shrink-0">
         
-        <!-- ======================= -->
-        <!-- MENU KHUSUS CREATOR     -->
-        <!-- ======================= -->
+        <!-- Menu Creator -->
         <template v-if="!auth.isAdmin.value">
-          <RouterLink to="/dashboard" class="text-gray-300 hover:text-white transition text-sm font-medium">
+          <RouterLink 
+            to="/dashboard" 
+            class="text-mist hover:text-ink px-2 sm:px-3 py-2 rounded-sm transition-colors"
+            active-class="text-ink font-medium"
+          >
             Dashboard
           </RouterLink>
 
-          <!-- Badge Paket Free -->
-          <span class="bg-purple-950/70 border border-purple-500/40 text-purple-300 px-2.5 py-1 rounded-full text-xs font-semibold flex items-center gap-1.5 shadow-sm">
-            <span class="w-1.5 h-1.5 rounded-full bg-purple-400"></span>
+          <!-- Paket Free (Teks Biasa) -->
+          <span class="text-mist hidden md:inline select-none">
             Paket Free
           </span>
 
-          <!-- Tombol Upgrade ke Pro -->
+          <!-- Tombol Upgrade ke Pro: tombol solid berlatar ink (terang) dengan teks bay, tinggi 44px, ikon Zap di kiri teks -->
           <button 
+            type="button"
             @click="showUpgradeModal = true"
-            class="bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-white px-3.5 py-1.5 rounded-lg text-xs font-bold transition shadow-lg shadow-orange-500/20 flex items-center gap-1.5 cursor-pointer"
+            class="h-[44px] px-3 sm:px-4 bg-ink hover:bg-mist text-bay font-medium rounded-sm flex items-center gap-1.5 sm:gap-2 transition-colors cursor-pointer text-sm sm:text-base whitespace-nowrap"
           >
-            <span>✨</span>
-            <span class="hidden sm:inline">Upgrade ke Pro</span>
+            <Zap :size="18" class="text-bay flex-shrink-0" />
+            <span>Upgrade ke Pro</span>
           </button>
         </template>
 
-        <!-- ======================= -->
-        <!-- MENU KHUSUS ADMIN       -->
-        <!-- ======================= -->
+        <!-- Menu Admin -->
         <template v-else>
-          <RouterLink to="/admin" class="text-purple-400 hover:text-purple-300 transition text-sm font-semibold">
+          <RouterLink 
+            to="/admin" 
+            class="text-mist hover:text-ink px-2 sm:px-3 py-2 rounded-sm transition-colors text-sm sm:text-base"
+            active-class="text-ink font-medium"
+          >
             Panel Admin
           </RouterLink>
-          <span class="bg-purple-900/60 border border-purple-500/50 text-purple-200 px-2.5 py-1 rounded-full text-xs font-bold shadow-sm">
-            Admin
-          </span>
         </template>
-        
-        <!-- Info Nama Pengguna (Untuk Semua Role) -->
-        <div class="flex items-center gap-2 bg-gray-800 px-3 py-1.5 rounded-full border border-gray-700 text-xs sm:text-sm">
-          <span class="text-gray-300 font-medium">{{ auth.username.value }}</span>
-        </div>
 
-        <!-- Tombol Keluar (Hapus token, role, dan data store -> /login) -->
+        <span class="w-[1px] h-5 bg-edge mx-1" aria-hidden="true"></span>
+
+        <!-- Nama Pengguna -->
+        <span class="text-ink font-mono tabular-nums text-sm sm:text-base hidden sm:inline">
+          {{ auth.username.value }}
+        </span>
+
+        <!-- Tombol Keluar (berbentuk tombol bertepi, tinggi minimal 44px) -->
         <button 
+          type="button"
           @click="handleLogout" 
-          class="bg-gray-800 hover:bg-red-900/60 hover:text-red-300 text-gray-300 px-3 py-1.5 rounded-lg text-xs font-medium border border-gray-700 transition cursor-pointer"
+          class="h-[44px] min-w-[44px] px-3 sm:px-4 bg-well hover:bg-edge text-mist hover:text-ink rounded-sm border border-edge transition-colors cursor-pointer text-sm sm:text-base flex items-center justify-center whitespace-nowrap"
         >
           Keluar
         </button>
+      </nav>
 
-        <!-- Avatar Inisial -->
-        <div class="w-9 h-9 bg-purple-600 rounded-full flex items-center justify-center text-white text-xs font-bold border-2 border-gray-700">
-          {{ userInitials }}
-        </div>
-      </div>
+      <!-- Mode Publik (Belum Login) -->
+      <nav v-else class="flex items-center gap-2 sm:gap-4 text-sm sm:text-base flex-shrink-0">
+        <RouterLink 
+          to="/" 
+          class="text-mist hover:text-ink px-2 sm:px-3 py-2 rounded-sm transition-colors"
+          active-class="text-ink font-medium"
+        >
+          Beranda
+        </RouterLink>
 
-      <!-- Tampilan Mode Publik (Belum Login) -->
-      <div v-else class="flex items-center gap-4 sm:gap-6">
-        <div class="hidden md:flex items-center space-x-8 text-sm font-medium">
-          <RouterLink to="/" class="text-gray-300 hover:text-white transition">Beranda</RouterLink>
-          <a href="/#cara-kerja" class="text-gray-300 hover:text-white transition">Cara Kerja</a>
-        </div>
-        <div class="flex items-center gap-3 border-l border-gray-700 pl-4 ml-2">
-          <RouterLink to="/login" class="text-gray-300 hover:text-white font-medium px-3 py-2 transition text-sm">
-            Masuk
-          </RouterLink>
-          <RouterLink to="/register" class="bg-purple-600 hover:bg-purple-700 text-white px-5 py-2 rounded-lg font-medium transition shadow-lg shadow-purple-500/30 text-sm">
-            Daftar
-          </RouterLink>
-        </div>
-      </div>
+        <span class="w-[1px] h-5 bg-edge mx-0.5 sm:mx-1" aria-hidden="true"></span>
+
+        <RouterLink 
+          to="/login" 
+          class="h-[44px] min-w-[44px] px-2.5 sm:px-4 flex items-center justify-center text-mist hover:text-ink rounded-sm transition-colors text-sm sm:text-base whitespace-nowrap"
+        >
+          Masuk
+        </RouterLink>
+        <RouterLink 
+          to="/register" 
+          class="h-[44px] min-w-[44px] px-3 sm:px-5 flex items-center justify-center bg-well hover:bg-edge text-ink rounded-sm border border-edge transition-colors font-medium text-sm sm:text-base whitespace-nowrap"
+        >
+          Daftar
+        </RouterLink>
+      </nav>
 
     </div>
-  </nav>
+  </header>
 
-  <!-- Modal Upgrade Free vs Pro (Hanya untuk Creator) -->
-  <div v-if="showUpgradeModal && !auth.isAdmin.value" class="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="bg-gray-900 border border-gray-800 rounded-2xl w-full max-w-2xl p-6 sm:p-8 relative shadow-2xl">
-      <button 
-        @click="showUpgradeModal = false" 
-        class="absolute top-4 right-4 text-gray-400 hover:text-white text-xl cursor-pointer"
-      >
-        ✕
-      </button>
-
-      <div class="text-center mb-6">
-        <span class="inline-block bg-amber-500/10 text-amber-400 border border-amber-500/30 text-xs px-3 py-1 rounded-full font-bold mb-2">
-          Paket Berlangganan
-        </span>
-        <h2 class="text-2xl font-bold text-white">Pilih Paket Kreativitasmu</h2>
-        <p class="text-gray-400 text-sm mt-1">Perbandingan fitur antara paket Free dan Pro di VisuMatch.</p>
+  <!-- Modal Segera Hadir Upgrade ke Pro -->
+  <div 
+    v-if="showUpgradeModal && !auth.isAdmin.value" 
+    class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="upgrade-title"
+  >
+    <div class="bg-bay border border-edge rounded-sm w-full max-w-lg p-6 text-ink">
+      <div class="flex items-center justify-between pb-4 border-b border-edge mb-5">
+        <h2 id="upgrade-title" class="text-xl font-medium text-ink">Upgrade ke Pro</h2>
+        <button 
+          type="button"
+          @click="showUpgradeModal = false" 
+          class="h-[44px] w-[44px] flex items-center justify-center text-mist hover:text-ink cursor-pointer rounded-sm"
+          aria-label="Tutup modal"
+        >
+          <X :size="20" />
+        </button>
       </div>
 
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-5 mb-6">
-        <!-- Paket Free -->
-        <div class="bg-gray-950/80 border border-gray-800 rounded-xl p-5 flex flex-col justify-between">
-          <div>
-            <div class="flex justify-between items-center mb-3">
-              <h3 class="font-bold text-white text-lg">Free</h3>
-              <span class="text-xs bg-gray-800 text-gray-300 px-2 py-0.5 rounded">Paket Aktif</span>
-            </div>
-            <p class="text-2xl font-extrabold text-white mb-4">Rp 0 <span class="text-xs font-normal text-gray-500">/ selamanya</span></p>
-            <ul class="space-y-2 text-xs text-gray-300 mb-4">
-              <li class="flex items-center gap-2">✓ Ekspor Timeline XML / EDL</li>
-              <li class="flex items-center gap-2">✓ Pencarian B-Roll Pexels & Pixabay</li>
-              <li class="flex items-center gap-2">✓ AI B-Roll Auto Matching</li>
-              <li class="flex items-center gap-2 text-gray-500">✕ Render Video Full MP4</li>
-              <li class="flex items-center gap-2 text-gray-500">✕ Resolusi 4K & Priority Queue</li>
-            </ul>
-          </div>
-          <button disabled class="w-full bg-gray-800 text-gray-400 py-2 rounded-lg text-xs font-semibold cursor-not-allowed">
-            Paket Saat Ini
-          </button>
-        </div>
+      <div class="space-y-4 mb-6">
+        <p class="text-base text-mist leading-relaxed">
+          Fitur paket Pro sedang dalam tahap penyelesaian. Berikut perbandingan kapasitas akun:
+        </p>
 
-        <!-- Paket Pro -->
-        <div class="bg-gradient-to-b from-purple-950/40 to-gray-950 border border-purple-500/50 rounded-xl p-5 flex flex-col justify-between relative shadow-lg shadow-purple-900/20">
-          <div class="absolute -top-3 right-4 bg-gradient-to-r from-amber-500 to-orange-500 text-white text-[10px] font-bold px-2 py-0.5 rounded-full shadow">
-            TERBAIK
+        <!-- Tabel Perbandingan Sederhana -->
+        <div class="border border-edge rounded-sm overflow-hidden text-sm">
+          <div class="grid grid-cols-3 bg-well border-b border-edge p-3 font-medium text-mist">
+            <div>Kapasitas</div>
+            <div class="text-center">Free</div>
+            <div class="text-center text-ink font-semibold">Pro</div>
           </div>
-          <div>
-            <div class="flex justify-between items-center mb-3">
-              <h3 class="font-bold text-white text-lg flex items-center gap-1.5">
-                <span>✨</span> Pro
-              </h3>
-            </div>
-            <p class="text-2xl font-extrabold text-purple-300 mb-4">Rp -- <span class="text-xs font-normal text-gray-500">/ bulan</span></p>
-            <ul class="space-y-2 text-xs text-gray-200 mb-4">
-              <li class="flex items-center gap-2">✓ Semua fitur paket Free</li>
-              <li class="flex items-center gap-2">✓ Render Otomatis MP4 di Server</li>
-              <li class="flex items-center gap-2">✓ Resolusi hingga 4K UHD</li>
-              <li class="flex items-center gap-2">✓ Kuota AI Matching Tanpa Batas</li>
-              <li class="flex items-center gap-2">✓ Prioritas Proses Pipeline AI</li>
-            </ul>
+          <div class="grid grid-cols-3 p-3 border-b border-edge items-center">
+            <span class="text-mist">Resolusi ekspor</span>
+            <span class="text-center text-ink">720p & 1080p</span>
+            <span class="text-center text-ink font-mono">Hingga 4K</span>
           </div>
-          
-          <div class="text-center">
-            <span class="inline-block w-full py-2 bg-gradient-to-r from-amber-500/20 to-orange-500/20 border border-amber-500/40 text-amber-300 rounded-lg text-xs font-bold mb-2">
-              Segera hadir
-            </span>
+          <div class="grid grid-cols-3 p-3 border-b border-edge items-center">
+            <span class="text-mist">B-Roll per menit</span>
+            <span class="text-center text-ink font-mono tabular-nums">5 klip</span>
+            <span class="text-center text-ink font-mono tabular-nums">Tanpa batas</span>
+          </div>
+          <div class="grid grid-cols-3 p-3 items-center">
+            <span class="text-mist">Antrean rendering</span>
+            <span class="text-center text-mist">Standar</span>
+            <span class="text-center text-ink">Prioritas tinggi</span>
           </div>
         </div>
+      </div>
+
+      <div class="flex justify-end pt-2">
+        <button 
+          type="button"
+          @click="showUpgradeModal = false" 
+          class="h-[44px] px-5 bg-well hover:bg-edge text-ink text-base rounded-sm border border-edge cursor-pointer"
+        >
+          Tutup
+        </button>
       </div>
     </div>
   </div>

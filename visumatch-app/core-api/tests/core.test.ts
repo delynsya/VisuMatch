@@ -307,4 +307,89 @@ describe('SearchService Unit Tests', () => {
       expect(emptyTitle.success).toBe(false);
     });
   });
+
+  describe('PixabayClient and External Search Error Handling Tests', () => {
+    it('validates searchBrollSchema bounds (q trimmed & max 100, page >= 1, per_page 3 to 200)', async () => {
+      const { searchBrollSchema } = await import('../src/schemas/index.js');
+
+      // Valid case
+      const valid = searchBrollSchema.safeParse({
+        q: '  drone footage  ',
+        page: '2',
+        per_page: '50',
+      });
+      expect(valid.success).toBe(true);
+      if (valid.success) {
+        expect(valid.data.q).toBe('drone footage');
+        expect(valid.data.page).toBe(2);
+        expect(valid.data.per_page).toBe(50);
+      }
+
+      // Empty q
+      const emptyQ = searchBrollSchema.safeParse({ q: '   ' });
+      expect(emptyQ.success).toBe(false);
+
+      // q > 100 chars
+      const longQ = searchBrollSchema.safeParse({ q: 'a'.repeat(101) });
+      expect(longQ.success).toBe(false);
+
+      // per_page < 3
+      const lowPerPage = searchBrollSchema.safeParse({ q: 'test', per_page: 2 });
+      expect(lowPerPage.success).toBe(false);
+
+      // per_page > 200
+      const highPerPage = searchBrollSchema.safeParse({ q: 'test', per_page: 201 });
+      expect(highPerPage.success).toBe(false);
+
+      // page < 1
+      const lowPage = searchBrollSchema.safeParse({ q: 'test', page: 0 });
+      expect(lowPage.success).toBe(false);
+    });
+
+    it('throws meaningful error if API key decryption fails due to corrupted data or key change', async () => {
+      const client = new PixabayClient();
+      const originalFindFirst = prisma.aPI_Configurations.findFirst;
+      (prisma.aPI_Configurations as any).findFirst = async () => ({
+        config_id: 2,
+        provider_name: 'pixabay',
+        api_key: 'invalidiv:invalidtag:invaliddata',
+        is_active: true,
+      });
+
+      try {
+        await expect(client.search('nature')).rejects.toThrow('API key tidak dapat dibaca, masukkan ulang di panel Admin');
+      } finally {
+        prisma.aPI_Configurations.findFirst = originalFindFirst;
+      }
+    });
+
+    it('returns empty array directly without network call when q is empty', async () => {
+      const client = new PixabayClient();
+      const res = await client.search('   ');
+      expect(res).toEqual([]);
+    });
+
+    it('keeps searchService warnings functioning when source=all and external fails', async () => {
+      const failingExternal: ExternalSearchProvider = {
+        search: async () => {
+          throw new Error('Pixabay API key tidak valid atau tidak terautentikasi');
+        },
+      };
+
+      const service = new searchService.constructor(failingExternal, mockInternal);
+      const res = await service.searchBroll({
+        query: 'pantai',
+        source: 'all',
+        page: 1,
+        perPage: 10,
+        orientation: 'landscape',
+      });
+
+      // Internal results still returned
+      expect(res.results.length).toBe(1);
+      expect(res.results[0].source).toBe('internal');
+      expect(res.warnings.length).toBeGreaterThan(0);
+      expect(res.warnings[0]).toContain('Pixabay API key tidak valid');
+    });
+  });
 });

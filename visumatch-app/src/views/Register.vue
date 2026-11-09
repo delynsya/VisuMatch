@@ -15,44 +15,68 @@ const showPassword = ref(false)
 const showConfirmPassword = ref(false)
 
 const isSubmitting = ref(false)
-const errorMessage = ref('')
+const generalError = ref('')
 
-// Client-side validations
-const validate = () => {
-  if (!username.value || username.value.trim().length < 3) {
-    return 'Username minimal 3 karakter.'
+// Kesalahan inline per kolom
+const fieldErrors = ref({
+  username: '',
+  email: '',
+  password: '',
+  confirmPassword: ''
+})
+
+const validateFields = () => {
+  let isValid = true
+  fieldErrors.value = {
+    username: '',
+    email: '',
+    password: '',
+    confirmPassword: ''
   }
-  if (!/^[a-zA-Z0-9_]+$/.test(username.value.trim())) {
-    return 'Username hanya boleh berupa huruf, angka, atau underscore.'
+
+  const u = username.value.trim()
+  if (!u || u.length < 3) {
+    fieldErrors.value.username = 'Nama pengguna minimal 3 karakter.'
+    isValid = false
+  } else if (!/^[a-zA-Z0-9_]+$/.test(u)) {
+    fieldErrors.value.username = 'Nama pengguna hanya boleh berisi huruf, angka, atau garis bawah.'
+    isValid = false
   }
-  if (!email.value || !email.value.includes('@') || !email.value.includes('.')) {
-    return 'Format alamat email tidak valid.'
+
+  const em = email.value.trim()
+  if (!em || !em.includes('@') || !em.includes('.')) {
+    fieldErrors.value.email = 'Format alamat email tidak valid.'
+    isValid = false
   }
-  if (!password.value || password.value.length < 8) {
-    return 'Kata sandi minimal 8 karakter.'
+
+  const p = password.value
+  if (!p || p.length < 8) {
+    fieldErrors.value.password = 'Kata sandi minimal 8 karakter.'
+    isValid = false
+  } else if (!/^(?=.*[a-zA-Z])(?=.*\d)/.test(p)) {
+    fieldErrors.value.password = 'Kata sandi harus memuat kombinasi huruf dan angka.'
+    isValid = false
   }
-  if (!/^(?=.*[a-zA-Z])(?=.*\d)/.test(password.value)) {
-    return 'Kata sandi harus mengandung kombinasi huruf dan angka.'
+
+  if (p !== confirmPassword.value) {
+    fieldErrors.value.confirmPassword = 'Konfirmasi kata sandi tidak cocok.'
+    isValid = false
   }
-  if (password.value !== confirmPassword.value) {
-    return 'Konfirmasi kata sandi tidak cocok.'
-  }
-  return null
+
+  return isValid
 }
 
 const handleRegister = async () => {
-  errorMessage.value = ''
-  const valError = validate()
-  if (valError) {
-    errorMessage.value = valError
-    showToast(valError, 'error')
+  generalError.value = ''
+  
+  if (!validateFields()) {
     return
   }
 
   isSubmitting.value = true
   try {
     const res = await api.register(username.value.trim(), email.value.trim(), password.value)
-    showToast(res.message || 'Pendaftaran berhasil! Kode verifikasi telah dikirim.', 'success')
+    showToast(res.message || 'Pendaftaran berhasil. Kode verifikasi dikirim.', 'success')
     router.push({
       path: '/verify-email',
       query: { email: email.value.trim() },
@@ -62,13 +86,13 @@ const handleRegister = async () => {
     const errMsg = err?.data?.error?.message
 
     if (errCode === 'USERNAME_TAKEN') {
-      errorMessage.value = 'Username sudah dipakai oleh pengguna lain.'
+      fieldErrors.value.username = 'Nama pengguna sudah terpakai. Pilih nama lain.'
     } else if (errCode === 'EMAIL_TAKEN') {
-      errorMessage.value = 'Email sudah terdaftar. Silakan login atau gunakan email lain.'
+      fieldErrors.value.email = 'Alamat email sudah terdaftar. Masuk ke akun Anda.'
     } else if (errCode === 'RESEND_TOO_SOON') {
-      errorMessage.value = errMsg || 'Harap tunggu 60 detik sebelum meminta kode baru.'
+      generalError.value = errMsg || 'Tunggu 60 detik sebelum meminta kode baru.'
     } else {
-      errorMessage.value = errMsg || 'Terjadi kesalahan saat pendaftaran. Silakan coba lagi.'
+      generalError.value = errMsg || 'Terjadi kesalahan saat pendaftaran. Periksa koneksi dan coba lagi.'
     }
   } finally {
     isSubmitting.value = false
@@ -77,132 +101,191 @@ const handleRegister = async () => {
 </script>
 
 <template>
-  <div class="relative min-h-[calc(100vh-76px)] flex flex-col items-center justify-center p-6 font-sans">
+  <div class="min-h-[calc(100vh-72px)] flex flex-col lg:flex-row bg-well text-ink">
     
-    <!-- KONTEN UTAMA -->
-    <div class="relative z-10 w-full max-w-6xl flex flex-col md:flex-row items-center gap-12 lg:gap-20">
-      
-      <!-- BAGIAN KIRI: Teks & Penjelasan Visual -->
-      <div class="w-full md:w-1/2 mt-6 md:mt-0">
-        <div class="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-gray-800/60 border border-gray-700/50 text-purple-300 text-xs font-bold tracking-wider backdrop-blur-md mb-8 shadow-lg">
-          <span>✨</span> IDE KECIL. KEMUNGKINAN BESAR.
+    <!-- SISI KIRI: Formulir rata kiri pada kolom sempit -->
+    <div class="w-full lg:w-[480px] flex-shrink-0 p-8 sm:p-12 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-edge bg-bay">
+      <div>
+        <div class="mb-8">
+          <h1 class="text-3xl font-semibold font-barlow text-ink tracking-tight">Daftar akun baru</h1>
+          <p class="text-base text-mist mt-2">Buat akun untuk memulai penyusunan klip dan proyek video.</p>
         </div>
-        <h1 class="text-4xl md:text-5xl lg:text-6xl font-bold text-white mb-6 leading-tight drop-shadow-2xl">
-          Bawa imajinasimu lebih jauh.
-        </h1>
-        <p class="text-gray-300 text-lg leading-relaxed max-w-lg drop-shadow-md">
-          Ubah rangkaian kata menjadi video yang bermakna. Biarkan AI membantu, tetap kamu yang bercerita.
-        </p>
 
-        <!-- Benefit AI -->
-        <div class="flex flex-col sm:flex-row gap-4 mt-8 text-emerald-400 text-xs font-bold">
-          <div class="flex items-center gap-2 bg-gray-900/60 px-3.5 py-2 rounded-lg border border-gray-800">
-            <span>✓</span> Terhubung ke Database B-Roll AI
+        <!-- Banner General Error jika ada -->
+        <div 
+          v-if="generalError" 
+          class="mb-6 p-4 bg-well border border-signal text-sm text-ink rounded-sm"
+          role="alert"
+        >
+          {{ generalError }}
+        </div>
+
+        <form @submit.prevent="handleRegister" class="space-y-4">
+          <!-- Username (label di atas kolom isian, tanpa ikon di dalam kolom) -->
+          <div>
+            <label for="reg-username" class="block text-sm font-medium text-mist mb-2">Nama pengguna</label>
+            <input 
+              id="reg-username"
+              v-model="username" 
+              type="text" 
+              required 
+              autocomplete="username"
+              placeholder="Contoh: editor_video" 
+              class="w-full h-[44px] px-3.5 bg-well border rounded-sm text-ink text-base placeholder:text-mist/50 outline-none"
+              :class="fieldErrors.username ? 'border-signal' : 'border-edge focus-visible:border-signal'"
+            />
+            <p v-if="fieldErrors.username" class="mt-1.5 text-xs text-signal">
+              {{ fieldErrors.username }}
+            </p>
           </div>
-          <div class="flex items-center gap-2 bg-gray-900/60 px-3.5 py-2 rounded-lg border border-gray-800">
-            <span>✓</span> Ekspor Final Cut Pro XML & EDL
+
+          <!-- Email (label di atas kolom isian, tanpa ikon di dalam kolom) -->
+          <div>
+            <label for="reg-email" class="block text-sm font-medium text-mist mb-2">Alamat email</label>
+            <input 
+              id="reg-email"
+              v-model="email" 
+              type="email" 
+              required 
+              autocomplete="email"
+              placeholder="nama@domain.com" 
+              class="w-full h-[44px] px-3.5 bg-well border rounded-sm text-ink text-base placeholder:text-mist/50 outline-none"
+              :class="fieldErrors.email ? 'border-signal' : 'border-edge focus-visible:border-signal'"
+            />
+            <p v-if="fieldErrors.email" class="mt-1.5 text-xs text-signal">
+              {{ fieldErrors.email }}
+            </p>
+          </div>
+          
+          <!-- Kata Sandi -->
+          <div>
+            <div class="flex items-center justify-between mb-2">
+              <label for="reg-password" class="block text-sm font-medium text-mist">Kata sandi</label>
+              <button 
+                type="button" 
+                @click="showPassword = !showPassword" 
+                class="text-xs text-mist hover:text-ink cursor-pointer"
+                tabindex="-1"
+              >
+                {{ showPassword ? 'Sembunyikan' : 'Perlihatkan' }}
+              </button>
+            </div>
+            <input 
+              id="reg-password"
+              v-model="password" 
+              :type="showPassword ? 'text' : 'password'" 
+              required 
+              autocomplete="new-password"
+              placeholder="Minimal 8 karakter huruf dan angka" 
+              class="w-full h-[44px] px-3.5 bg-well border rounded-sm text-ink text-base placeholder:text-mist/50 outline-none"
+              :class="fieldErrors.password ? 'border-signal' : 'border-edge focus-visible:border-signal'"
+            />
+            <p v-if="fieldErrors.password" class="mt-1.5 text-xs text-signal">
+              {{ fieldErrors.password }}
+            </p>
+          </div>
+
+          <!-- Konfirmasi Kata Sandi -->
+          <div>
+            <div class="flex items-center justify-between mb-2">
+              <label for="reg-confirm" class="block text-sm font-medium text-mist">Konfirmasi kata sandi</label>
+              <button 
+                type="button" 
+                @click="showConfirmPassword = !showConfirmPassword" 
+                class="text-xs text-mist hover:text-ink cursor-pointer"
+                tabindex="-1"
+              >
+                {{ showConfirmPassword ? 'Sembunyikan' : 'Perlihatkan' }}
+              </button>
+            </div>
+            <input 
+              id="reg-confirm"
+              v-model="confirmPassword" 
+              :type="showConfirmPassword ? 'text' : 'password'" 
+              required 
+              autocomplete="new-password"
+              placeholder="Ulangi kata sandi" 
+              class="w-full h-[44px] px-3.5 bg-well border rounded-sm text-ink text-base placeholder:text-mist/50 outline-none"
+              :class="fieldErrors.confirmPassword ? 'border-signal' : 'border-edge focus-visible:border-signal'"
+            />
+            <p v-if="fieldErrors.confirmPassword" class="mt-1.5 text-xs text-signal">
+              {{ fieldErrors.confirmPassword }}
+            </p>
+          </div>
+
+          <!-- Tombol Daftar (Tinggi 44px, tanpa panah, tanpa emoji) -->
+          <button 
+            type="submit" 
+            :disabled="isSubmitting" 
+            class="w-full h-[44px] bg-teal-tape hover:brightness-110 text-ink text-base font-medium rounded-sm border border-edge transition-colors cursor-pointer disabled:opacity-50 mt-4 flex items-center justify-center"
+          >
+            {{ isSubmitting ? 'Mendaftarkan akun...' : 'Daftar sekarang' }}
+          </button>
+        </form>
+
+        <div class="mt-8 pt-6 border-t border-edge text-sm text-mist">
+          Sudah memiliki akun?
+          <RouterLink to="/login" class="text-ink hover:underline font-medium ml-1">
+            Masuk di sini
+          </RouterLink>
+        </div>
+      </div>
+
+      <div class="mt-10 pt-4 border-t border-edge text-xs text-mist font-mono">
+        REGISTRASI PENGGUNA • ENKRIPSI IDENTITAS
+      </div>
+    </div>
+
+    <!-- SISI KANAN LAYAR LEBAR: Potongan penggaris timeline statis dengan timecode -->
+    <div class="hidden lg:flex flex-1 flex-col justify-between bg-well p-12 overflow-hidden select-none">
+      
+      <div class="flex items-center justify-between border-b border-edge pb-5">
+        <div>
+          <span class="text-xs text-mist font-mono uppercase block mb-1">Timecode Playhead</span>
+          <span class="font-barlow text-4xl text-ink font-bold tabular-nums tracking-wider">00:00:00:00</span>
+        </div>
+        <div class="text-right">
+          <span class="text-xs text-mist font-mono uppercase block mb-1">Format Standar</span>
+          <span class="font-barlow text-base text-mist tabular-nums">SMPTE 29.97 fps • NLE Ready</span>
+        </div>
+      </div>
+
+      <!-- Penggaris Timeline Statis -->
+      <div class="my-auto py-12 border-y border-edge bg-bay">
+        <div class="relative h-10 border-b border-edge font-barlow text-sm text-mist tabular-nums overflow-hidden flex items-end">
+          <div class="w-1/6 border-l border-mist/40 pl-2 pb-1">00:00:00:00</div>
+          <div class="w-1/6 border-l border-edge pl-2 pb-1">00:00:15:00</div>
+          <div class="w-1/6 border-l border-mist/40 pl-2 pb-1">00:00:30:00</div>
+          <div class="w-1/6 border-l border-edge pl-2 pb-1">00:00:45:00</div>
+          <div class="w-1/6 border-l border-mist/40 pl-2 pb-1">00:01:00:00</div>
+          <div class="w-1/6 border-l border-edge pl-2 pb-1">00:01:15:00</div>
+          
+          <div class="absolute left-0 top-0 bottom-0 w-[2px] bg-signal">
+            <div class="w-0 h-0 border-l-[4px] border-l-transparent border-r-[4px] border-r-transparent border-t-[6px] border-t-signal -ml-[3px]"></div>
+          </div>
+        </div>
+
+        <div class="mt-5 space-y-3 font-mono text-sm px-2">
+          <div class="flex items-center gap-3">
+            <span class="w-10 text-mist text-right font-barlow text-base">V2</span>
+            <div class="flex-1 h-8 bg-well border border-edge rounded-[2px] relative flex items-center px-3">
+              <span class="text-xs text-mist">Track B-Roll</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-3">
+            <span class="w-10 text-mist text-right font-barlow text-base">A1</span>
+            <div class="flex-1 h-8 bg-well border border-edge rounded-[2px] relative flex items-center px-3">
+              <span class="text-xs text-mist">Track A-Roll</span>
+            </div>
           </div>
         </div>
       </div>
 
-      <!-- BAGIAN KANAN: Form Register Aktif -->
-      <div class="w-full md:w-1/2 max-w-md mx-auto">
-        <div class="bg-gray-900/80 backdrop-blur-xl border border-gray-800 p-8 sm:p-10 rounded-3xl shadow-2xl">
-          <h2 class="text-2xl font-bold text-white mb-2">Mulai cerita pertamamu</h2>
-          <p class="text-gray-400 text-sm mb-6">Pendaftaran Akun Kreator Baru</p>
-
-          <!-- Error Alert Banner -->
-          <div v-if="errorMessage" class="mb-5 bg-red-950/60 border border-red-500/40 text-red-200 text-xs p-3.5 rounded-xl flex items-start gap-2.5">
-            <span class="text-sm mt-[-2px]">⚠️</span>
-            <span class="flex-1 leading-relaxed">{{ errorMessage }}</span>
-          </div>
-
-          <form @submit.prevent="handleRegister" class="space-y-4">
-            <div>
-              <label class="block text-xs font-medium text-gray-300 mb-1.5">Username</label>
-              <input 
-                v-model="username" 
-                type="text" 
-                required 
-                placeholder="Pilih username unik (min. 3 karakter)" 
-                class="w-full px-4 py-3 rounded-xl bg-gray-950/80 border border-gray-700/50 text-white focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition text-sm placeholder-gray-600 outline-none" 
-              />
-            </div>
-
-            <div>
-              <label class="block text-xs font-medium text-gray-300 mb-1.5">Email</label>
-              <input 
-                v-model="email" 
-                type="email" 
-                required 
-                placeholder="nama@email.com" 
-                class="w-full px-4 py-3 rounded-xl bg-gray-950/80 border border-gray-700/50 text-white focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition text-sm placeholder-gray-600 outline-none" 
-              />
-            </div>
-            
-            <div>
-              <label class="block text-xs font-medium text-gray-300 mb-1.5">Kata Sandi</label>
-              <div class="relative">
-                <input 
-                  v-model="password" 
-                  :type="showPassword ? 'text' : 'password'" 
-                  required 
-                  placeholder="Min. 8 karakter (huruf & angka)" 
-                  class="w-full px-4 py-3 pr-11 rounded-xl bg-gray-950/80 border border-gray-700/50 text-white focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition text-sm placeholder-gray-600 outline-none" 
-                />
-                <button 
-                  type="button" 
-                  @click="showPassword = !showPassword" 
-                  class="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white transition p-1 text-sm cursor-pointer select-none"
-                  :title="showPassword ? 'Sembunyikan sandi' : 'Tampilkan sandi'"
-                >
-                  <span v-if="showPassword">👁️</span>
-                  <span v-else>👁️‍🗨️</span>
-                </button>
-              </div>
-            </div>
-
-            <div>
-              <label class="block text-xs font-medium text-gray-300 mb-1.5">Konfirmasi Kata Sandi</label>
-              <div class="relative">
-                <input 
-                  v-model="confirmPassword" 
-                  :type="showConfirmPassword ? 'text' : 'password'" 
-                  required 
-                  placeholder="Ulangi kata sandi" 
-                  class="w-full px-4 py-3 pr-11 rounded-xl bg-gray-950/80 border border-gray-700/50 text-white focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition text-sm placeholder-gray-600 outline-none" 
-                />
-                <button 
-                  type="button" 
-                  @click="showConfirmPassword = !showConfirmPassword" 
-                  class="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white transition p-1 text-sm cursor-pointer select-none"
-                  :title="showConfirmPassword ? 'Sembunyikan konfirmasi sandi' : 'Tampilkan konfirmasi sandi'"
-                >
-                  <span v-if="showConfirmPassword">👁️</span>
-                  <span v-else>👁️‍🗨️</span>
-                </button>
-              </div>
-            </div>
-
-            <button 
-              type="submit" 
-              :disabled="isSubmitting" 
-              class="w-full bg-purple-600 border border-purple-400 hover:bg-purple-700 text-white font-bold py-3.5 px-4 rounded-xl transition shadow-lg shadow-purple-500/20 text-sm mt-4 flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
-            >
-              <span v-if="isSubmitting" class="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
-              <span>Daftar Akun Kreator</span> <span>→</span>
-            </button>
-          </form>
-
-          <div class="mt-8 text-center text-xs text-gray-400">
-            Sudah memiliki akun? 
-            <RouterLink to="/login" class="text-purple-400 font-bold hover:text-purple-300 transition">
-              Masuk di sini
-            </RouterLink>
-          </div>
-        </div>
+      <div class="flex items-center justify-between text-xs text-mist font-mono border-t border-edge pt-5">
+        <span>TIMELINE RULER CALIBRATION</span>
+        <span class="tabular-nums">RESOLUTION 1920x1080</span>
       </div>
-      
+
     </div>
   </div>
 </template>

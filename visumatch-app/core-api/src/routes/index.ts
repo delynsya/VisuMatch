@@ -10,6 +10,7 @@ import {
   createProjectHandler,
   getProjectsHandler,
   getProjectDetailHandler,
+  updateProjectHandler,
   deleteProjectHandler,
   updateAISettingsHandler,
 } from '../controllers/projectController.js';
@@ -233,6 +234,99 @@ export async function appRoutes(app: FastifyInstance) {
   app.post('/projects', { preHandler: [authenticate, authorizeRole(['Creator'])] }, createProjectHandler);
   app.get('/projects', { preHandler: [authenticate, authorizeRole(['Creator'])] }, getProjectsHandler);
   app.get('/projects/:id', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, getProjectDetailHandler);
+  app.patch(
+    '/projects/:id',
+    {
+      preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership],
+      schema: {
+        description: 'Mengubah nama proyek yang dimiliki Creator',
+        tags: ['Projects'],
+        summary: 'Update nama proyek',
+        security: [{ Bearer: [] }],
+        params: {
+          type: 'object',
+          required: ['id'],
+          properties: {
+            id: { type: 'string', description: 'ID Proyek' },
+          },
+        },
+        body: {
+          type: 'object',
+          required: ['project_name'],
+          properties: {
+            project_name: { type: 'string', minLength: 1, maxLength: 100, description: 'Nama proyek baru' },
+          },
+        },
+        response: {
+          200: {
+            type: 'object',
+            properties: {
+              project: {
+                type: 'object',
+                properties: {
+                  project_id: { type: 'number' },
+                  user_id: { type: 'number' },
+                  project_name: { type: 'string' },
+                  resolution: { type: 'string' },
+                  created_at: { type: 'string' },
+                  updated_at: { type: 'string' },
+                },
+              },
+            },
+          },
+          400: {
+            type: 'object',
+            properties: {
+              error: {
+                type: 'object',
+                properties: {
+                  code: { type: 'string' },
+                  message: { type: 'string' },
+                },
+              },
+            },
+          },
+          403: {
+            type: 'object',
+            properties: {
+              error: {
+                type: 'object',
+                properties: {
+                  code: { type: 'string' },
+                  message: { type: 'string' },
+                },
+              },
+            },
+          },
+          404: {
+            type: 'object',
+            properties: {
+              error: {
+                type: 'object',
+                properties: {
+                  code: { type: 'string' },
+                  message: { type: 'string' },
+                },
+              },
+            },
+          },
+          422: {
+            type: 'object',
+            properties: {
+              error: {
+                type: 'object',
+                properties: {
+                  code: { type: 'string' },
+                  message: { type: 'string' },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    updateProjectHandler
+  );
   app.delete('/projects/:id', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, deleteProjectHandler);
   app.put('/projects/:id/ai-settings', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, updateAISettingsHandler);
 

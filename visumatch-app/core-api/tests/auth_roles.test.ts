@@ -283,4 +283,129 @@ describe('Role & Ownership Security Tests', () => {
     expect(res.status).toBe(403);
     expect(res.body.error.code).toBe('FORBIDDEN');
   });
+
+  describe('PATCH /projects/:id Update Project Name Tests', () => {
+    it('Creator A can rename their own project', async () => {
+      const res = await request
+        .patch(`/api/v1/projects/${projectAId}`)
+        .set('Authorization', `Bearer ${creatorAToken}`)
+        .send({ project_name: '  Project A Renamed  ' });
+
+      expect(res.status).toBe(200);
+      expect(res.body.project.project_name).toBe('Project A Renamed');
+      expect(res.body.project.project_id).toBe(projectAId);
+    });
+
+    it('validates project_name length between 1 and 100 characters', async () => {
+      // Empty or whitespace only
+      const resEmpty = await request
+        .patch(`/api/v1/projects/${projectAId}`)
+        .set('Authorization', `Bearer ${creatorAToken}`)
+        .send({ project_name: '   ' });
+
+      expect(resEmpty.status).toBe(422);
+
+      // Exceeds 100 characters
+      const resLong = await request
+        .patch(`/api/v1/projects/${projectAId}`)
+        .set('Authorization', `Bearer ${creatorAToken}`)
+        .send({ project_name: 'a'.repeat(101) });
+
+      expect(resLong.status).toBe(422);
+    });
+
+    it('returns 403 when Creator B tries to rename Creator A project', async () => {
+      const res = await request
+        .patch(`/api/v1/projects/${projectAId}`)
+        .set('Authorization', `Bearer ${creatorBToken}`)
+        .send({ project_name: 'Hacked Project Name' });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    });
+
+    it('returns 404 when renaming non-existent project', async () => {
+      const res = await request
+        .patch('/api/v1/projects/999999')
+        .set('Authorization', `Bearer ${creatorAToken}`)
+        .send({ project_name: 'Non Existent' });
+
+      expect(res.status).toBe(404);
+      expect(res.body.error.code).toBe('PROJECT_NOT_FOUND');
+    });
+  });
+
+  describe('SMTP & Verification Failure Handling', () => {
+    it('returns 502 EMAIL_SEND_FAILED when SMTP configured but send fails on register', async () => {
+      const mailerModule = await import('../src/integrations/mailer.js');
+      const originalTransporter = mailerModule.getTransporter();
+      
+      const failUsername = `testuser_fail_reg_${Date.now()}`;
+      const failEmail = `fail_reg_${Date.now()}@example.com`;
+
+      mailerModule.setTransporter({
+        verify: async () => true,
+        sendMail: async () => {
+          const err: any = new Error('Connection refused');
+          err.code = 'ECONNREFUSED';
+          throw err;
+        },
+      } as any);
+
+      const res = await request
+        .post('/api/v1/auth/register')
+        .send({ username: failUsername, email: failEmail, password: 'Password123' });
+
+      expect(res.status).toBe(502);
+      expect(res.body.error.code).toBe('EMAIL_SEND_FAILED');
+
+      mailerModule.setTransporter(originalTransporter);
+
+      await prisma.users.deleteMany({
+        where: { username: { in: [failUsername] } },
+      });
+    });
+
+    it('returns 502 EMAIL_SEND_FAILED when SMTP configured but send fails on resend-code', async () => {
+      const mailerModule = await import('../src/integrations/mailer.js');
+      const originalTransporter = mailerModule.getTransporter();
+
+      const resendUsername = `testuser_fail_resend_${Date.now()}`;
+      const resendEmail = `fail_resend_${Date.now()}@example.com`;
+
+      // Register first with fallback
+      await request
+        .post('/api/v1/auth/register')
+        .send({ username: resendUsername, email: resendEmail, password: 'Password123' });
+
+      // Mock SMTP send failure
+      mailerModule.setTransporter({
+        verify: async () => true,
+        sendMail: async () => {
+          const err: any = new Error('SMTP Timeout');
+          err.code = 'ETIMEDOUT';
+          throw err;
+        },
+      } as any);
+
+      // Fast-forward or wait to avoid RESEND_TOO_SOON
+      await prisma.email_Verifications.updateMany({
+        where: { user: { username: resendUsername } },
+        data: { created_at: new Date(Date.now() - 120 * 1000) },
+      });
+
+      const res = await request
+        .post('/api/v1/auth/resend-code')
+        .send({ email: resendEmail });
+
+      expect(res.status).toBe(502);
+      expect(res.body.error.code).toBe('EMAIL_SEND_FAILED');
+
+      mailerModule.setTransporter(originalTransporter);
+
+      await prisma.users.deleteMany({
+        where: { username: { in: [resendUsername] } },
+      });
+    });
+  });
 });

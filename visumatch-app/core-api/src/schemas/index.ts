@@ -32,8 +32,12 @@ export const loginSchema = z.object({
 });
 
 export const createProjectSchema = z.object({
-  project_name: z.string().min(1, 'Project name is required').max(100),
+  project_name: z.string().trim().min(1, 'Project name is required').max(100, 'Project name cannot exceed 100 characters'),
   resolution: z.string().default('1080p'),
+});
+
+export const updateProjectSchema = z.object({
+  project_name: z.string().trim().min(1, 'Project name is required').max(100, 'Project name cannot exceed 100 characters'),
 });
 
 export const updateAISettingsSchema = z.object({
@@ -42,10 +46,10 @@ export const updateAISettingsSchema = z.object({
 });
 
 export const searchBrollSchema = z.object({
-  q: z.string().trim().min(2, 'Query must be at least 2 characters').max(100, 'Query must be under 100 characters'),
+  q: z.string().trim().min(1, 'Query cannot be empty').max(100, 'Query must be under 100 characters'),
   source: z.enum(['all', 'external', 'internal']).default('all'),
-  page: z.coerce.number().int().min(1).default(1),
-  per_page: z.coerce.number().int().min(1).max(50).default(12),
+  page: z.coerce.number().int().min(1, 'Page must be at least 1').default(1),
+  per_page: z.coerce.number().int().min(3, 'per_page must be at least 3').max(200, 'per_page cannot exceed 200').default(12),
   orientation: z.enum(['landscape', 'portrait', 'square']).default('landscape'),
 });
 

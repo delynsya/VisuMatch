@@ -4,8 +4,8 @@ import { pixabayClient } from './pixabayClient.js';
 
 export class DynamicExternalSearchProvider implements ExternalSearchProvider {
   constructor(
-    private pexels: ExternalSearchProvider = pexelsClient,
-    private pixabay: ExternalSearchProvider = pixabayClient
+    public pexels: ExternalSearchProvider = pexelsClient,
+    public pixabay: ExternalSearchProvider = pixabayClient
   ) {}
 
   async search(query: string, page = 1, perPage = 12, orientation = 'landscape'): Promise<BRollSearchResult[]> {

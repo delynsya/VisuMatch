@@ -1,10 +1,16 @@
+import dotenv from 'dotenv';
+dotenv.config({ override: true });
 import { buildApp } from './app.js';
 import { config } from './config/env.js';
+import { verifySmtp } from './integrations/mailer.js';
 import fs from 'fs/promises';
 
 async function start() {
   // Ensure storage directories exist
   await fs.mkdir(config.storageRoot, { recursive: true });
+
+  // Verify SMTP readiness on startup
+  await verifySmtp();
 
   const app = await buildApp();
 

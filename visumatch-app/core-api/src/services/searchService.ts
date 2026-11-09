@@ -53,6 +53,9 @@ export class SearchService {
         } else {
           warnings.push(`EXTERNAL_SEARCH_FAILED: ${err.message}`);
         }
+        if (err.code || err.statusCode) {
+          throw err;
+        }
       }
       return { query, page, results: externalResults, warnings };
     }

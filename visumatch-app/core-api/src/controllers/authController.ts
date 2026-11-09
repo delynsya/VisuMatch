@@ -11,23 +11,14 @@ import {
   resendCodeSchema,
   loginSchema,
 } from '../schemas/index.js';
-import { sendVerificationEmail } from '../integrations/mailer.js';
-
-function maskEmail(email: string): string {
-  const [local, domain] = email.split('@');
-  if (!domain) return email;
-  if (local.length <= 2) {
-    return `${local[0]}***@${domain}`;
-  }
-  return `${local[0]}${'*'.repeat(local.length - 2)}${local[local.length - 1]}@${domain}`;
-}
+import { sendVerificationEmail, maskEmail } from '../integrations/mailer.js';
 
 async function createAndSendVerificationCode(userId: number, email: string): Promise<void> {
   const rawCode = crypto.randomInt(100000, 1000000).toString();
   const codeHash = await bcrypt.hash(rawCode, 10);
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes from now
 
-  await prisma.email_Verifications.create({
+  const verification = await prisma.email_Verifications.create({
     data: {
       user_id: userId,
       code_hash: codeHash,
@@ -37,7 +28,14 @@ async function createAndSendVerificationCode(userId: number, email: string): Pro
     },
   });
 
-  await sendVerificationEmail(email, rawCode);
+  try {
+    await sendVerificationEmail(email, rawCode);
+  } catch (err) {
+    await prisma.email_Verifications.delete({
+      where: { verification_id: verification.verification_id },
+    }).catch(() => {});
+    throw err;
+  }
 }
 
 export async function registerHandler(request: FastifyRequest, reply: FastifyReply) {
@@ -104,7 +102,14 @@ export async function registerHandler(request: FastifyRequest, reply: FastifyRep
     },
   });
 
-  await createAndSendVerificationCode(newUser.user_id, email);
+  try {
+    await createAndSendVerificationCode(newUser.user_id, email);
+  } catch (err) {
+    await prisma.users.delete({
+      where: { user_id: newUser.user_id },
+    }).catch(() => {});
+    throw err;
+  }
 
   return reply.status(201).send({
     message: 'Kode verifikasi dikirim',

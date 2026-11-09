@@ -55,7 +55,6 @@ const handleInput = (index, event) => {
   const value = event.target.value
   errorMessage.value = ''
 
-  // Only take the last character if multiple chars were entered
   if (value.length > 0) {
     const lastChar = value.slice(-1)
     if (/^[0-9]$/.test(lastChar)) {
@@ -70,7 +69,6 @@ const handleInput = (index, event) => {
     digits.value[index] = ''
   }
 
-  // Auto verify if all filled
   if (isCodeComplete.value) {
     handleVerify()
   }
@@ -113,14 +111,14 @@ const handlePaste = (event) => {
 
 const handleVerify = async () => {
   if (!email.value) {
-    errorMessage.value = 'Alamat email tidak ditemukan. Silakan lakukan pendaftaran atau login kembali.'
+    errorMessage.value = 'Alamat email belum diisi. Masukkan alamat email Anda.'
     showToast(errorMessage.value, 'error')
     return
   }
 
   const code = digits.value.join('')
   if (code.length !== 6) {
-    errorMessage.value = 'Silakan masukkan 6 digit kode verifikasi lengkap.'
+    errorMessage.value = 'Masukkan 6 digit kode verifikasi dengan lengkap.'
     return
   }
 
@@ -132,9 +130,8 @@ const handleVerify = async () => {
     const data = await api.verifyEmail(email.value, code)
     if (data.token && data.user) {
       auth.setAuth(data.token, data.user)
-      showToast('Email berhasil diverifikasi! Selamat datang.', 'success')
+      showToast('Email terverifikasi. Selamat datang.', 'success')
 
-      // Role check for direction: Admin -> /admin; Creator -> /dashboard
       if (data.user.role === 'Admin') {
         router.push('/admin')
       } else {
@@ -146,13 +143,13 @@ const handleVerify = async () => {
     const errMsg = err?.data?.error?.message
 
     if (errCode === 'TOO_MANY_ATTEMPTS' || err?.status === 429) {
-      errorMessage.value = errMsg || 'Terlalu banyak percobaan yang salah. Silakan minta kode baru.'
+      errorMessage.value = errMsg || 'Batas percobaan terlampaui. Minta kode verifikasi baru.'
     } else if (errCode === 'CODE_EXPIRED') {
-      errorMessage.value = errMsg || 'Kode verifikasi telah kedaluwarsa. Silakan kirim ulang kode baru.'
+      errorMessage.value = errMsg || 'Kode verifikasi kedaluwarsa. Minta pengiriman ulang kode baru.'
     } else if (errCode === 'INVALID_CODE') {
-      errorMessage.value = errMsg || 'Kode verifikasi salah atau tidak valid.'
+      errorMessage.value = errMsg || 'Kode verifikasi tidak sesuai. Periksa kembali angka yang dimasukkan.'
     } else {
-      errorMessage.value = errMsg || 'Gagal memverifikasi kode. Silakan coba lagi.'
+      errorMessage.value = errMsg || 'Verifikasi gagal. Periksa koneksi jaringan dan coba lagi.'
     }
   } finally {
     isVerifying.value = false
@@ -162,7 +159,7 @@ const handleVerify = async () => {
 const handleResend = async () => {
   if (resendCountdown.value > 0 || isResending.value) return
   if (!email.value) {
-    errorMessage.value = 'Alamat email tidak ditemukan.'
+    errorMessage.value = 'Alamat email belum ditentukan.'
     return
   }
 
@@ -172,7 +169,7 @@ const handleResend = async () => {
 
   try {
     const res = await api.resendCode(email.value)
-    successMessage.value = res.message || 'Kode verifikasi baru telah dikirimkan ke email Anda.'
+    successMessage.value = res.message || 'Kode verifikasi baru telah dikirim ke email.'
     showToast(successMessage.value, 'success')
     startCountdown(60)
   } catch (err) {
@@ -180,11 +177,11 @@ const handleResend = async () => {
     const errMsg = err?.data?.error?.message
 
     if (errCode === 'RESEND_TOO_SOON') {
-      errorMessage.value = errMsg || 'Harap tunggu 60 detik sebelum meminta kode baru.'
+      errorMessage.value = errMsg || 'Tunggu 60 detik sebelum meminta kode baru.'
     } else if (errCode === 'RATE_LIMIT_EXCEEDED') {
-      errorMessage.value = errMsg || 'Batas pengiriman kode tercapai (maks 5 kali per jam).'
+      errorMessage.value = errMsg || 'Batas pengiriman kode tercapai (maksimal 5 kali per jam).'
     } else {
-      errorMessage.value = errMsg || 'Gagal mengirim ulang kode verifikasi.'
+      errorMessage.value = errMsg || 'Gagal mengirim kode verifikasi. Coba beberapa saat lagi.'
     }
   } finally {
     isResending.value = false
@@ -193,45 +190,56 @@ const handleResend = async () => {
 </script>
 
 <template>
-  <div class="relative min-h-[calc(100vh-76px)] flex items-center justify-center p-6 font-sans overflow-hidden">
-    <!-- Konten Utama Card -->
-    <div class="relative z-10 w-full max-w-lg mx-auto">
-      <div class="bg-gray-900/80 backdrop-blur-xl border border-gray-800 p-8 sm:p-10 rounded-3xl shadow-2xl">
-        
-        <!-- Header -->
-        <div class="text-center mb-6">
-          <div class="w-14 h-14 bg-purple-900/40 border border-purple-500/30 text-purple-300 rounded-2xl flex items-center justify-center text-2xl mx-auto mb-4 shadow-lg shadow-purple-900/20">
-            ✉️
-          </div>
-          <h2 class="text-2xl font-bold text-white mb-2">Verifikasi Email Anda</h2>
-          <p class="text-gray-400 text-sm">
-            Masukkan 6 digit kode OTP yang kami kirimkan ke:
-          </p>
-          <p class="text-purple-300 font-semibold text-sm mt-1 break-all">
-            {{ email || '(email tidak ditentukan)' }}
-          </p>
-          <p class="text-xs text-amber-400/90 mt-2 font-medium">
-            ⏱️ Kode berlaku 10 menit
+  <div class="min-h-[calc(100vh-72px)] flex flex-col lg:flex-row bg-well text-ink">
+    
+    <!-- SISI KIRI: Formulir rata kiri pada kolom sempit -->
+    <div class="w-full lg:w-[480px] flex-shrink-0 p-8 sm:p-12 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-edge bg-bay">
+      <div>
+        <div class="mb-8">
+          <h1 class="text-3xl font-semibold font-barlow text-ink tracking-tight">Verifikasi email</h1>
+          <p class="text-base text-mist mt-2 leading-relaxed">
+            Masukkan 6 digit kode OTP yang telah dikirim ke:
+            <span class="text-ink font-mono block mt-1 break-all">{{ email || '(alamat email belum diisi)' }}</span>
           </p>
         </div>
 
-        <!-- Input Email manual jika query kosong -->
+        <!-- Input Email manual jika query URL kosong -->
         <div v-if="!email" class="mb-5">
-          <label class="block text-xs font-medium text-gray-300 mb-1.5">Alamat Email</label>
+          <label for="verify-email-input" class="block text-sm font-medium text-mist mb-2">
+            Alamat email terdaftar
+          </label>
           <input 
+            id="verify-email-input"
             v-model="email" 
             type="email" 
-            placeholder="Masukkan email Anda" 
-            class="w-full px-4 py-3 rounded-xl bg-gray-950/80 border border-gray-700/50 text-white focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition text-sm outline-none"
+            required
+            placeholder="nama@domain.com" 
+            class="w-full h-[44px] px-3.5 bg-well border border-edge rounded-sm text-ink text-base outline-none focus-visible:border-signal"
           />
         </div>
 
-        <!-- 6 Digit Input -->
+        <!-- Banner Error -->
+        <div 
+          v-if="errorMessage" 
+          class="mb-6 p-4 bg-well border border-signal text-sm text-ink rounded-sm"
+          role="alert"
+        >
+          {{ errorMessage }}
+        </div>
+
+        <!-- Banner Sukses -->
+        <div 
+          v-if="successMessage" 
+          class="mb-6 p-4 bg-well border border-moss text-sm text-ink rounded-sm"
+          role="status"
+        >
+          {{ successMessage }}
+        </div>
+
+        <!-- 6 Kotak Berukuran Seragam (minimal area sentuh 44x44px) -->
         <div class="mb-6">
-          <label class="block text-xs font-medium text-gray-400 text-center mb-3">
-            Kode Verifikasi 6 Digit
-          </label>
-          <div class="flex justify-center gap-2 sm:gap-3" @paste="handlePaste">
+          <label class="block text-sm font-medium text-mist mb-3">Kode verifikasi (6 angka)</label>
+          <div class="grid grid-cols-6 gap-2.5" @paste="handlePaste">
             <input
               v-for="(digit, idx) in digits"
               :key="idx"
@@ -240,62 +248,100 @@ const handleResend = async () => {
               inputmode="numeric"
               maxlength="2"
               :value="digit"
+              :aria-label="'Digit kode ke-' + (idx + 1)"
               @input="handleInput(idx, $event)"
               @keydown="handleKeyDown(idx, $event)"
-              class="w-11 h-14 sm:w-12 sm:h-16 text-center text-xl sm:text-2xl font-bold rounded-xl bg-gray-950 border border-gray-700/70 text-white focus:border-purple-500 focus:ring-2 focus:ring-purple-500/40 outline-none transition selection:bg-purple-600"
+              class="w-full h-[52px] min-w-[44px] text-center text-2xl font-semibold font-barlow tabular-nums rounded-sm bg-well border border-edge text-ink outline-none focus-visible:border-signal"
             />
           </div>
         </div>
 
-        <!-- Alert Error Message -->
-        <div v-if="errorMessage" class="mb-5 bg-red-950/60 border border-red-500/40 text-red-200 text-xs sm:text-sm p-3.5 rounded-xl flex items-start gap-2.5">
-          <span class="text-base mt-[-2px]">⚠️</span>
-          <span class="flex-1 leading-relaxed">{{ errorMessage }}</span>
-        </div>
-
-        <!-- Alert Success Message -->
-        <div v-if="successMessage" class="mb-5 bg-emerald-950/60 border border-emerald-500/40 text-emerald-200 text-xs sm:text-sm p-3.5 rounded-xl flex items-start gap-2.5">
-          <span class="text-base mt-[-2px]">✅</span>
-          <span class="flex-1 leading-relaxed">{{ successMessage }}</span>
-        </div>
-
-        <!-- Tombol Verifikasi -->
+        <!-- Tombol Verifikasi (Tinggi minimal 44px) -->
         <button
           type="button"
           @click="handleVerify"
           :disabled="isVerifying || !isCodeComplete"
-          class="w-full bg-purple-600 border border-purple-400 hover:bg-purple-700 text-white font-bold py-3.5 px-4 rounded-xl transition shadow-lg shadow-purple-500/20 text-sm flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+          class="w-full h-[44px] bg-teal-tape hover:brightness-110 text-ink text-base font-medium rounded-sm border border-edge transition-colors cursor-pointer disabled:opacity-50 flex items-center justify-center"
         >
-          <span v-if="isVerifying" class="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
-          <span>Verifikasi</span>
-          <span v-if="!isVerifying">✓</span>
+          {{ isVerifying ? 'Memverifikasi kode...' : 'Verifikasi kode' }}
         </button>
 
-        <!-- Tombol Kirim Ulang Kode -->
-        <div class="mt-6 pt-5 border-t border-gray-800 text-center flex flex-col items-center gap-2">
-          <p class="text-xs text-gray-400">
-            Tidak menerima kode di kotak masuk atau spam?
-          </p>
+        <!-- Kirim Ulang Kode -->
+        <div class="mt-8 pt-6 border-t border-edge flex items-center justify-between text-sm">
+          <span class="text-mist">Tidak menerima kode?</span>
           <button
             type="button"
             @click="handleResend"
             :disabled="resendCountdown > 0 || isResending"
-            class="text-xs font-semibold text-purple-400 hover:text-purple-300 disabled:text-gray-500 transition cursor-pointer flex items-center gap-1.5"
+            class="text-ochre hover:underline disabled:text-mist cursor-pointer disabled:no-underline font-medium"
           >
-            <span v-if="isResending" class="w-3 h-3 border-2 border-purple-400 border-t-transparent rounded-full animate-spin"></span>
-            <span v-if="resendCountdown > 0">Kirim ulang kode dalam ({{ resendCountdown }}s)</span>
-            <span v-else>Kirim ulang kode</span>
+            <span v-if="resendCountdown > 0">Kirim ulang ({{ resendCountdown }} detik)</span>
+            <span v-else>{{ isResending ? 'Mengirim ulang...' : 'Kirim ulang kode' }}</span>
           </button>
         </div>
 
-        <!-- Link Navigasi Kembali -->
-        <div class="mt-6 text-center">
-          <RouterLink to="/login" class="text-xs text-gray-400 hover:text-white transition">
-            ← Kembali ke Halaman Login
+        <div class="mt-4 text-sm">
+          <RouterLink to="/login" class="text-mist hover:text-ink">
+            Kembali ke halaman masuk
           </RouterLink>
         </div>
-
       </div>
+
+      <div class="mt-10 pt-4 border-t border-edge text-xs text-mist font-mono">
+        VERIFIKASI IDENTITAS • KODE SATU KALI PAKAI
+      </div>
+    </div>
+
+    <!-- SISI KANAN LAYAR LEBAR: Potongan penggaris timeline statis dengan timecode -->
+    <div class="hidden lg:flex flex-1 flex-col justify-between bg-well p-12 overflow-hidden select-none">
+      
+      <div class="flex items-center justify-between border-b border-edge pb-5">
+        <div>
+          <span class="text-xs text-mist font-mono uppercase block mb-1">Timecode Playhead</span>
+          <span class="font-barlow text-4xl text-ink font-bold tabular-nums tracking-wider">00:00:10:00</span>
+        </div>
+        <div class="text-right">
+          <span class="text-xs text-mist font-mono uppercase block mb-1">Status Verifikasi</span>
+          <span class="font-barlow text-base text-ochre tabular-nums">Pemeriksaan Keamanan</span>
+        </div>
+      </div>
+
+      <!-- Penggaris Timeline Statis -->
+      <div class="my-auto py-12 border-y border-edge bg-bay">
+        <div class="relative h-10 border-b border-edge font-barlow text-sm text-mist tabular-nums overflow-hidden flex items-end">
+          <div class="w-1/6 border-l border-mist/40 pl-2 pb-1">00:00:00:00</div>
+          <div class="w-1/6 border-l border-edge pl-2 pb-1">00:00:02:00</div>
+          <div class="w-1/6 border-l border-mist/40 pl-2 pb-1">00:00:04:00</div>
+          <div class="w-1/6 border-l border-edge pl-2 pb-1">00:00:06:00</div>
+          <div class="w-1/6 border-l border-mist/40 pl-2 pb-1">00:00:08:00</div>
+          <div class="w-1/6 border-l border-edge pl-2 pb-1">00:00:10:00</div>
+          
+          <div class="absolute left-[85%] top-0 bottom-0 w-[2px] bg-signal">
+            <div class="w-0 h-0 border-l-[4px] border-l-transparent border-r-[4px] border-r-transparent border-t-[6px] border-t-signal -ml-[3px]"></div>
+          </div>
+        </div>
+
+        <div class="mt-5 space-y-3 font-mono text-sm px-2">
+          <div class="flex items-center gap-3">
+            <span class="w-10 text-mist text-right font-barlow text-base">V2</span>
+            <div class="flex-1 h-8 bg-well border border-edge rounded-[2px] relative flex items-center px-3">
+              <span class="text-xs text-mist">Track B-Roll</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-3">
+            <span class="w-10 text-mist text-right font-barlow text-base">A1</span>
+            <div class="flex-1 h-8 bg-well border border-edge rounded-[2px] relative flex items-center px-3">
+              <span class="text-xs text-mist">Track A-Roll</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="flex items-center justify-between text-xs text-mist font-mono border-t border-edge pt-5">
+        <span>TIMELINE RULER CALIBRATION</span>
+        <span class="tabular-nums">RESOLUTION 1920x1080</span>
+      </div>
+
     </div>
   </div>
 </template>

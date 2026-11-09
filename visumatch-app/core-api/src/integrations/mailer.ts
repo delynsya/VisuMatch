@@ -1,38 +1,139 @@
 import nodemailer, { Transporter } from 'nodemailer';
 import { config } from '../config/env.js';
+import { AppError } from '../utils/errors.js';
 
 let transporter: Transporter | null = null;
 
-function getTransporter(): Transporter | null {
-  if (!config.smtpHost || !config.smtpUser) {
+export function maskEmail(email: string): string {
+  if (!email || !email.includes('@')) return email || '';
+  const [local, domain] = email.split('@');
+  if (local.length <= 2) {
+    return `${local[0]}***@${domain}`;
+  }
+  return `${local[0]}${'*'.repeat(local.length - 2)}${local[local.length - 1]}@${domain}`;
+}
+
+export function logSmtpConfigLengths(): void {
+  const lengths = [
+    `SMTP_HOST: len=${config.smtpHost.length}`,
+    `SMTP_PORT: len=${String(config.smtpPort).length}`,
+    `SMTP_SECURE: len=${String(config.smtpSecure).length}`,
+    `SMTP_USER: len=${config.smtpUser.length}`,
+    `SMTP_PASS: len=${config.smtpPass.length}`,
+    `MAIL_FROM: len=${config.mailFrom.length}`,
+  ];
+  console.log(`[SMTP] Variabel terdeteksi (${lengths.join(', ')})`);
+}
+
+export function getEmptySmtpVariables(): string[] {
+  const missing: string[] = [];
+  if (!config.smtpHost) missing.push('SMTP_HOST');
+  if (!config.smtpPort) missing.push('SMTP_PORT');
+  if (config.smtpSecure === undefined || config.smtpSecure === null) missing.push('SMTP_SECURE');
+  if (!config.smtpUser) missing.push('SMTP_USER');
+  if (!config.smtpPass) missing.push('SMTP_PASS');
+  if (!config.mailFrom) missing.push('MAIL_FROM');
+  return missing;
+}
+
+export function isSmtpConfigured(): boolean {
+  if (transporter) {
+    return true;
+  }
+  const host = config.smtpHost.trim();
+  const user = config.smtpUser.trim();
+  const pass = config.smtpPass.trim();
+  return Boolean(host || user || pass);
+}
+
+export function setTransporter(customTransporter: Transporter | null): void {
+  transporter = customTransporter;
+}
+
+export function resetTransporter(): void {
+  transporter = null;
+}
+
+export function getTransporter(): Transporter | null {
+  if (transporter) {
+    return transporter;
+  }
+
+  const host = config.smtpHost.trim();
+  if (!host) {
     return null;
   }
 
-  if (!transporter) {
-    transporter = nodemailer.createTransport({
-      host: config.smtpHost,
-      port: config.smtpPort,
-      secure: config.smtpSecure,
-      auth: {
-        user: config.smtpUser,
-        pass: config.smtpPass,
-      },
-    });
+  const transportConfig: any = {
+    host,
+    port: config.smtpPort,
+    secure: config.smtpSecure,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
+  };
+
+  if (config.smtpUser || config.smtpPass) {
+    transportConfig.auth = {
+      user: config.smtpUser,
+      pass: config.smtpPass,
+    };
   }
 
+  transporter = nodemailer.createTransport(transportConfig);
   return transporter;
 }
 
-export async function sendVerificationEmail(toEmail: string, code: string): Promise<void> {
-  const mailer = getTransporter();
+export async function verifySmtp(): Promise<boolean> {
+  logSmtpConfigLengths();
+  const emptyVars = getEmptySmtpVariables();
+  const emptyMsg = emptyVars.length > 0 ? ` (variabel kosong: ${emptyVars.join(', ')})` : '';
 
+  if (!isSmtpConfigured()) {
+    console.warn(`[SMTP] Verifikasi gagal: SMTP belum dikonfigurasi${emptyMsg}`);
+    return false;
+  }
+
+  const mailer = getTransporter();
   if (!mailer) {
-    if (config.nodeEnv === 'development') {
+    console.error(`[SMTP] Verifikasi gagal: Host SMTP belum dikonfigurasi${emptyMsg}`);
+    return false;
+  }
+
+  try {
+    await mailer.verify();
+    console.log(`[SMTP] SMTP siap${emptyMsg}`);
+    return true;
+  } catch (error: any) {
+    const errorCode = error?.code ? `[${error.code}] ` : '';
+    const errorMessage = error?.message || String(error);
+    console.error(`[SMTP] Verifikasi gagal: ${errorCode}${errorMessage}${emptyMsg}`);
+    return false;
+  }
+}
+
+export async function sendVerificationEmail(toEmail: string, code: string): Promise<void> {
+  const isConfigured = isSmtpConfigured();
+
+  if (!isConfigured) {
+    console.warn('[SMTP] SMTP belum dikonfigurasi, kode dicetak di log');
+    if (config.nodeEnv !== 'production') {
       console.log(`\n========================================`);
       console.log(`[MAILER DEV MODE] OTP Code for ${toEmail}: ${code}`);
       console.log(`========================================\n`);
     }
     return;
+  }
+
+  const masked = maskEmail(toEmail);
+  console.log(`[SMTP] Pengiriman email verifikasi dimulai ke ${masked}`);
+
+  const mailer = getTransporter();
+  if (!mailer) {
+    const errorCode = 'CONFIG_ERROR';
+    const errorMessage = 'Host SMTP belum dikonfigurasi';
+    console.error(`[SMTP] Pengiriman email verifikasi gagal ke ${masked}: [${errorCode}] ${errorMessage}`);
+    throw new AppError(502, 'EMAIL_SEND_FAILED', 'Gagal mengirim email verifikasi');
   }
 
   const html = `
@@ -67,10 +168,18 @@ export async function sendVerificationEmail(toEmail: string, code: string): Prom
     </html>
   `;
 
-  await mailer.sendMail({
-    from: config.mailFrom,
-    to: toEmail,
-    subject: 'Kode Verifikasi Email VisuMatch',
-    html,
-  });
+  try {
+    const info = await mailer.sendMail({
+      from: config.mailFrom,
+      to: toEmail,
+      subject: 'Kode Verifikasi Email VisuMatch',
+      html,
+    });
+    console.log(`[SMTP] Pengiriman email verifikasi sukses ke ${masked} (messageId: ${info.messageId})`);
+  } catch (error: any) {
+    const errorCode = error?.code || error?.responseCode || 'SEND_ERROR';
+    const errorMessage = error?.message || String(error);
+    console.error(`[SMTP] Pengiriman email verifikasi gagal ke ${masked}: [${errorCode}] ${errorMessage}`);
+    throw new AppError(502, 'EMAIL_SEND_FAILED', 'Gagal mengirim email verifikasi');
+  }
 }
