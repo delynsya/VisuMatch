@@ -8,6 +8,7 @@ export interface TokenPayload {
   userId: number;
   username: string;
   role: 'Admin' | 'Creator';
+  tv?: number;
 }
 
 declare module 'fastify' {
@@ -30,12 +31,27 @@ export async function authenticate(request: FastifyRequest, reply: FastifyReply)
     throw new AppError(401, 'UNAUTHORIZED', 'Missing or invalid Authorization header or token query parameter');
   }
 
+  let decoded: TokenPayload;
   try {
-    const decoded = jwt.verify(token, config.jwtSecret) as TokenPayload;
-    request.user = decoded;
+    decoded = jwt.verify(token, config.jwtSecret) as TokenPayload;
   } catch (err) {
     throw new AppError(401, 'INVALID_TOKEN', 'Token is expired or invalid');
   }
+
+  const user = await prisma.users.findUnique({
+    where: { user_id: decoded.userId },
+    select: { token_version: true, is_active: true },
+  });
+
+  if (!user || !user.is_active) {
+    throw new AppError(401, 'ACCOUNT_INACTIVE', 'Akun tidak aktif. Silakan hubungi dukungan.');
+  }
+
+  if ((decoded.tv ?? 0) !== user.token_version) {
+    throw new AppError(401, 'SESSION_REVOKED', 'Sesi login sudah tidak berlaku. Silakan masuk kembali.');
+  }
+
+  request.user = decoded;
 }
 
 export function authorizeRole(roles: ('Admin' | 'Creator')[]) {

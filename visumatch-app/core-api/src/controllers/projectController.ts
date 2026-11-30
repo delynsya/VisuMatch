@@ -5,6 +5,7 @@ import { prisma } from '../utils/prisma.js';
 import { config } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
 import { createProjectSchema, updateProjectSchema, updateAISettingsSchema } from '../schemas/index.js';
+import { getQuotaForUser } from '../services/subscriptionService.js';
 
 export async function createProjectHandler(request: FastifyRequest, reply: FastifyReply) {
   const parseResult = createProjectSchema.safeParse(request.body);
@@ -14,6 +15,16 @@ export async function createProjectHandler(request: FastifyRequest, reply: Fasti
 
   const { project_name, resolution } = parseResult.data;
   const userId = request.user!.userId;
+
+  const quota = await getQuotaForUser(userId);
+  if (quota.projects.used >= quota.projects.limit) {
+    const planLabel = quota.plan === 'premium' ? 'Premium' : 'Free';
+    throw new AppError(
+      403,
+      'PLAN_PROJECT_LIMIT',
+      `Batas jumlah project paket ${planLabel} (${quota.projects.limit} project) sudah tercapai. Hapus project lama atau upgrade ke Premium.`,
+    );
+  }
 
   const project = await prisma.projects.create({
     data: {

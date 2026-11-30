@@ -26,8 +26,20 @@ export async function manualTranscribeHandler(request: FastifyRequest, reply: Fa
   const { id } = request.params as { id: string };
   const projectId = parseInt(id, 10);
 
-  await pipelineService.runTranscribe(projectId);
-  return reply.send({ success: true, message: 'Transcription completed' });
+  const body = (request.body || {}) as { language?: string };
+  const language =
+    typeof body.language === 'string' && body.language.trim()
+      ? body.language.trim().slice(0, 10)
+      : undefined;
+
+  const result = await pipelineService.runTranscribe(projectId, language);
+  return reply.send({
+    success: true,
+    message: 'Transcription completed',
+    language: result.language,
+    duration: result.duration,
+    segments: result.segments,
+  });
 }
 
 export async function manualExtractKeywordsHandler(request: FastifyRequest, reply: FastifyReply) {

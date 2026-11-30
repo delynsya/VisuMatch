@@ -1,6 +1,7 @@
 import axios, { AxiosInstance } from 'axios';
 import { config } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
+import { debugLog } from '../utils/debugLog.js';
 
 export interface TranscribeResponse {
   duration: number;
@@ -32,6 +33,39 @@ export interface NormalizeQueryResponse {
   source: 'llm' | 'fallback';
   search_query_en: string;
   tokens: string[];
+}
+
+export interface AudioContextRequest {
+  song_title?: string | null;
+  artist?: string | null;
+  genre?: string | null;
+  context_hint?: string | null;
+  mood_hint?: string | null;
+  transcript?: string | null;
+  duration: number;
+  language: string;
+  aspect_ratio: string;
+  range_start?: number;
+  range_end?: number | null;
+  max_clips?: number;
+  min_clip_duration?: number;
+  max_clip_duration?: number;
+}
+
+export interface AudioContextSegment {
+  start: number;
+  end: number;
+  search_query: string;
+  keywords?: string[];
+  mood: string;
+  reason: string;
+}
+
+export interface AudioContextResponse {
+  source: 'llm' | 'fallback';
+  overall_mood: string;
+  bpm_estimate: number;
+  segments: AudioContextSegment[];
 }
 
 export class AIClient {
@@ -72,14 +106,14 @@ export class AIClient {
 
   async transcribe(filePath: string, language: string): Promise<TranscribeResponse> {
     if (config.mockAi) {
+      debugLog('ai-client', 'MOCK_AI active: returning neutral mock transcript');
       return {
         duration: 30.0,
         language,
         segments: [
-          { start: 0.0, end: 5.0, text: 'Halo semuanya, selamat datang di video pemandangan alam kami.' },
-          { start: 5.0, end: 12.0, text: 'Hari ini kita akan menjelajahi keindahan pantai dan deburan ombak laut.' },
-          { start: 12.0, end: 20.0, text: 'Lalu kita akan naik ke gunung dan menikmati suasana hutan yang sejuk.' },
-          { start: 20.0, end: 30.0, text: 'Terima kasih telah menonton dan jangan lupa subscribe.' },
+          { start: 0.0, end: 10.0, text: 'Mock transcription segment one.' },
+          { start: 10.0, end: 20.0, text: 'Mock transcription segment two.' },
+          { start: 20.0, end: 30.0, text: 'Mock transcription segment three.' },
         ],
       };
     }
@@ -101,12 +135,13 @@ export class AIClient {
     llmApiKey?: string
   ): Promise<ExtractKeywordsResponse> {
     if (config.mockAi) {
+      debugLog('ai-client', 'MOCK_AI active: returning neutral mock keywords');
       return {
         source: 'llm',
         keywords: [
-          { keyword: 'pemandangan alam', search_query_en: 'nature landscape', start: 0.0, end: 5.0, segment_index: 0 },
-          { keyword: 'pantai', search_query_en: 'tropical beach ocean waves', start: 5.0, end: 12.0, segment_index: 1 },
-          { keyword: 'gunung dan hutan', search_query_en: 'mountain forest green nature', start: 12.0, end: 20.0, segment_index: 2 },
+          { keyword: 'city street', search_query_en: 'city street', start: 0.0, end: 10.0, segment_index: 0 },
+          { keyword: 'urban lights', search_query_en: 'urban lights', start: 10.0, end: 20.0, segment_index: 1 },
+          { keyword: 'cinematic motion', search_query_en: 'cinematic motion', start: 20.0, end: 30.0, segment_index: 2 },
         ],
       };
     }
@@ -149,6 +184,25 @@ export class AIClient {
         '/v1/keywords/suggest-alternative',
         { segment_text: segmentText, previous_keyword: previousKeyword, language },
         { headers, timeout: 30000 }
+      );
+      return res.data;
+    });
+  }
+
+  async analyzeAudioContext(
+    payload: AudioContextRequest,
+    llmApiKey?: string
+  ): Promise<AudioContextResponse> {
+    const headers: Record<string, string> = {};
+    if (llmApiKey) {
+      headers['X-LLM-Api-Key'] = llmApiKey;
+    }
+
+    return this.callWithRetry(async () => {
+      const res = await this.client.post<AudioContextResponse>(
+        '/v1/audio/context-segments',
+        payload,
+        { headers, timeout: 60000 }
       );
       return res.data;
     });

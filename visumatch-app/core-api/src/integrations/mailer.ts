@@ -183,3 +183,84 @@ export async function sendVerificationEmail(toEmail: string, code: string): Prom
     throw new AppError(502, 'EMAIL_SEND_FAILED', 'Gagal mengirim email verifikasi');
   }
 }
+
+export async function sendPremiumExpiryEmail(
+  toEmail: string,
+  username: string,
+  expiresAt: Date,
+  daysLeft: number,
+  renewalOrderId: string | null = null,
+  renewalUrl: string | null = null,
+): Promise<void> {
+  const isConfigured = isSmtpConfigured();
+  const masked = maskEmail(toEmail);
+  const expiryLabel = new Date(expiresAt).toLocaleDateString('id-ID', {
+    day: '2-digit',
+    month: 'long',
+    year: 'numeric',
+  });
+
+  if (!isConfigured) {
+    console.warn('[SMTP] SMTP belum dikonfigurasi, email pengingat Premium dicetak di log');
+    if (config.nodeEnv !== 'production') {
+      console.log(
+        `[MAILER DEV MODE] Premium expiry reminder for ${toEmail}: expires ${expiryLabel} (${daysLeft} hari lagi), renewal=${renewalOrderId || '-'}`,
+      );
+    }
+    return;
+  }
+
+  const mailer = getTransporter();
+  if (!mailer) {
+    throw new AppError(502, 'EMAIL_SEND_FAILED', 'Gagal mengirim email pengingat');
+  }
+
+  const renewalBlock = renewalOrderId
+    ? `<p>Perpanjangan otomatis Anda sedang diproses. Selesaikan pembayaran invoice <strong>${renewalOrderId}</strong>${
+        renewalUrl ? ` melalui <a href="${renewalUrl}">halaman pembayaran Midtrans</a>` : ' di halaman Langganan'
+      } agar Premium tetap aktif.</p>`
+    : `<p>Buka halaman Langganan untuk memperpanjang Premium sebelum masa aktif berakhir.</p>`;
+
+  const html = `
+    <!DOCTYPE html>
+    <html lang="id">
+    <head>
+      <meta charset="UTF-8">
+      <title>Pengingat Premium VisuMatch</title>
+      <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f4f4f7; color: #333333; margin: 0; padding: 20px; }
+        .container { max-width: 520px; margin: 0 auto; background-color: #ffffff; padding: 32px; border-radius: 8px; border: 1px solid #e2e8f0; }
+        .title { font-size: 20px; font-weight: bold; color: #1e293b; margin-bottom: 16px; }
+        .highlight { background-color: #f1f5f9; border-radius: 6px; padding: 14px; margin: 20px 0; color: #2563eb; font-weight: bold; }
+        .footer { font-size: 13px; color: #64748b; line-height: 1.5; margin-top: 24px; }
+      </style>
+    </head>
+    <body>
+      <div class="container">
+        <div class="title">Premium VisuMatch akan berakhir</div>
+        <p>Halo ${username || 'Creator'},</p>
+        <p>Paket Premium Anda akan berakhir pada:</p>
+        <div class="highlight">${expiryLabel} (${daysLeft} hari lagi)</div>
+        ${renewalBlock}
+        <p>Setelah masa aktif berakhir, akun otomatis kembali ke paket Free (720p + watermark).</p>
+        <p class="footer">Email ini dikirim otomatis oleh VisuMatch. Abaikan jika Anda sudah memperpanjang.</p>
+      </div>
+    </body>
+    </html>
+  `;
+
+  try {
+    const info = await mailer.sendMail({
+      from: config.mailFrom,
+      to: toEmail,
+      subject: 'Premium VisuMatch akan berakhir',
+      html,
+    });
+    console.log(`[SMTP] Email pengingat Premium terkirim ke ${masked} (messageId: ${info.messageId})`);
+  } catch (error: any) {
+    const errorCode = error?.code || error?.responseCode || 'SEND_ERROR';
+    const errorMessage = error?.message || String(error);
+    console.error(`[SMTP] Email pengingat Premium gagal ke ${masked}: [${errorCode}] ${errorMessage}`);
+    throw new AppError(502, 'EMAIL_SEND_FAILED', 'Gagal mengirim email pengingat');
+  }
+}

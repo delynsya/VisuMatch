@@ -68,6 +68,73 @@ Dokumentasi OpenAPI Swagger interaktif dapat diakses di:
 - `POST /auth/login` - Login username/password -> JWT token
 - `GET /auth/me` - Ambil profil pengguna saat ini
 
+### Pengaturan Akun (butuh Bearer token)
+Semua endpoint memakai `authenticate`. Endpoint bertanda Creator juga memakai `authorizeRole(['Creator'])`.
+
+- `PATCH /auth/profile` - Ubah `username` (3–50 karakter, huruf/angka/garis bawah, unik). Mengembalikan token baru.
+- `POST /auth/avatar` - Upload avatar `multipart/form-data` field `file`; hanya PNG/JPEG/WEBP, maks 2 MB. Disimpan di `storage/avatars/`.
+- `DELETE /auth/avatar` - Hapus avatar.
+- `GET /auth/me/avatar?token=<jwt>` - Stream avatar milik user yang login (dipakai `<img>`).
+- `POST /auth/change-password` - Body `{ current_password, new_password }`; validasi kekuatan (min 8, huruf+angka), rate limit 5/jam. Menaikkan `token_version` dan mengembalikan token baru; sesi lain otomatis logout.
+- `POST /auth/logout-all` - Keluarkan semua perangkat dengan menaikkan `token_version`.
+- `POST /auth/change-email/request` - Body `{ new_email }`; kirim OTP 6 digit ke email baru, rate limit 5/jam + jeda 60 detik. Email baru disimpan sementara di `pending_email`.
+- `POST /auth/change-email/verify` - Body `{ code }`; verifikasi OTP `purpose='change_email'`, lalu terapkan email baru dan naikkan `token_version`.
+- `DELETE /auth/change-email` - Batalkan permintaan ganti email.
+- `GET /auth/subscription` - Plan efektif (`free`/`premium`), `plan_expires_at`, `days_remaining`, `is_lifetime`.
+- `POST /auth/subscription/upgrade` (Creator) - Premium 30 hari; memperpanjang dari tanggal berakhir bila masih aktif.
+- `POST /auth/subscription/cancel` (Creator) - Kembali ke Free sekarang dan hapus tanggal berakhir.
+- `DELETE /auth/account` (Creator) - Body `{ password }`; hapus semua project + file terkait, lalu soft-delete akun (`is_active=false`, anonimisasi username/email). Admin tidak diizinkan.
+
+Catatan keamanan:
+- `authenticate` memeriksa `token_version` dan `is_active`, sehingga token lama otomatis tidak berlaku setelah ganti password, ganti email, logout-all, atau hapus akun.
+- Plan kedaluwarsa (`plan_expires_at` lampau) diperlakukan sebagai `free`, termasuk pada endpoint export.
+
+### Premium & Pembayaran (Midtrans Sandbox)
+Plan:
+- **Free**: ekspor 720p + watermark, 3 ekspor/hari, maks 5 project.
+- **Premium**: 720p/1080p tanpa watermark, 30 ekspor/hari, maks 50 project.
+- Paket Premium: 1 bulan Rp 49.000, 2 bulan Rp 97.000, 3 bulan Rp 144.900. Trial 7 hari sekali per akun.
+
+Konfigurasi (`core-api/.env`):
+```env
+MIDTRANS_MOCK=true
+MIDTRANS_MODE=sandbox
+MIDTRANS_SERVER_KEY=
+MIDTRANS_CLIENT_KEY=
+MIDTRANS_SNAP_URL=https://app.sandbox.midtrans.com/snap/snap.js
+MIDTRANS_API_BASE=https://api.sandbox.midtrans.com
+MIDTRANS_SNAP_BASE=https://app.sandbox.midtrans.com
+MIDTRANS_VERIFY_STATUS=true
+MIDTRANS_EXPIRY_MINUTES=1440
+
+FREE_DAILY_EXPORT_LIMIT=3
+PREMIUM_DAILY_EXPORT_LIMIT=30
+FREE_MAX_PROJECTS=5
+PREMIUM_MAX_PROJECTS=50
+PREMIUM_TRIAL_DAYS=7
+EXPIRY_REMINDER_DAYS=3
+```
+
+Catatan keamanan:
+- `MIDTRANS_SERVER_KEY` hanya dipakai di backend dan tidak pernah dikirim ke frontend.
+- `MIDTRANS_CLIENT_KEY` dikirim ke frontend lewat `GET /billing/config` setelah login (tidak di-hardcode di source).
+- `MIDTRANS_MOCK=true` (default dev) membuat checkout memakai token palsu dan menyediakan endpoint simulasi. Set `MIDTRANS_MOCK=false` dan isi key sandbox untuk uji Snap asli.
+
+Endpoint:
+- `GET /billing/plans` (publik) - daftar paket, harga, trial, dan batas plan.
+- `GET /billing/config` (auth) - `client_key`, `snap_url`, `is_sandbox`, `mock`.
+- `POST /billing/checkout` (Creator) - Body `{ months: 1|2|3, auto_renew: boolean }`; membuat transaksi pending + Snap token.
+- `POST /billing/trial` (Creator) - Klaim trial Premium 7 hari (sekali per akun).
+- `GET /billing/transactions` (Creator) - Riwayat pembayaran.
+- `GET /billing/transactions/:orderId` (Creator) - Status satu transaksi (polling).
+- `POST /billing/notification` (publik) - Webhook Midtrans; verifikasi `signature_key` SHA512 + kecocokan nominal. Plan hanya berubah setelah status `settlement`/`capture` valid.
+- `POST /billing/dev/simulate` (dev + mock) - Simulasi notifikasi pembayaran.
+
+Perilaku:
+- Auto-renew berupa invoice pengingat otomatis, bukan penagihan diam-diam. Saat H-3 job periodik membuat transaksi renewal pending + email.
+- Premium kedaluwarsa otomatis kembali ke Free lewat job periodik dan `effectivePlan()`.
+- Tombol batal langganan hanya mematikan auto-renew; Premium tetap aktif sampai `plan_expires_at`.
+
 ### Projects
 - `POST /projects` - Buat proyek baru
 - `GET /projects` - List proyek (Creator melihat miliknya, Admin melihat semua)
@@ -104,8 +171,81 @@ Dokumentasi OpenAPI Swagger interaktif dapat diakses di:
 - `POST /timeline/local-asset` - Pasang aset internal langsung ke timeline
 
 ### Export
-- `POST /projects/:id/export/video` - Balasan 501 `NOT_IMPLEMENTED` pada mode deadline
-- `GET /projects/:id/export/timeline?format=xml|edl` - Download timeline format **Final Cut Pro XML** atau **CMX3600 EDL**
+
+#### Prasyarat FFmpeg (Windows)
+Ekspor video memakai FFmpeg di server, bukan browser. Pasang FFmpeg + FFprobe:
+
+```powershell
+winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements
+# atau
+choco install ffmpeg -y
+```
+
+Verifikasi:
+
+```powershell
+ffmpeg -version
+ffprobe -version
+```
+
+Alternatif tanpa PATH, set di `core-api/.env`:
+
+```env
+FFMPEG_PATH=C:\ffmpeg\bin\ffmpeg.exe
+FFPROBE_PATH=C:\ffmpeg\bin\ffprobe.exe
+EXPORT_RETENTION_HOURS=6
+EXPORT_CONCURRENCY=1
+EXPORT_WATERMARK_TEXT=VisuMatch
+```
+
+Jika FFmpeg tidak ditemukan:
+- Server mencatat error saat startup.
+- `POST /projects/:id/export/video` mengembalikan `503 FFMPEG_NOT_FOUND` dengan pesan yang bisa ditampilkan ke user.
+
+#### Plan & watermark
+- Plan dibaca dari kolom `Users.plan` di database, bukan dari body request.
+- `free` → hanya `720p`, watermark `VisuMatch`.
+- `premium` → `720p` atau `1080p`, tanpa watermark.
+- `POST /auth/upgrade-premium` mengubah plan user yang sedang login menjadi `premium` secara langsung (untuk alur upgrade di dialog export).
+
+#### Endpoint
+- `GET /projects/:id/export/options` - Opsi ekspor sesuai plan: `plan`, `ratio`, `format`, `watermark`, daftar `resolutions` beserta `allowed`, `default_file_name`.
+- `POST /projects/:id/export/video` - Mulai ekspor async. Body:
+  ```json
+  {
+    "resolution": "720p",
+    "file_name": "video-final",
+    "format": "mp4"
+  }
+  ```
+  Respons `202`:
+  ```json
+  { "jobId": 12, "job": { "job_id": 12, "status": "queued", "progress": 0 } }
+  ```
+- `GET /exports/:jobId` - Status job: `queued`, `rendering`, `done`, `failed`, beserta `progress` (0-100), `error_message`, `download_available`.
+- `GET /exports/:jobId/download` - Download file MP4. Jika file sudah dibersihkan → `410 EXPORT_FILE_EXPIRED`.
+- `GET /projects/:id/exports` - Riwayat ekspor proyek (maks 50 terbaru).
+- `GET /projects/:id/export/timeline?format=xml|edl` - Download timeline **Final Cut Pro XML** atau **CMX3600 EDL**.
+
+#### Pipeline render
+- Queue in-process (concurrency default 1) agar render tidak memblokir request lain.
+- Klip B-Roll eksternal diunduh ke temp `storage/exports/tmp-*`.
+- Filter FFmpeg menyusun:
+  - `trim` + `scale` + `crop` + `fps` per klip B-Roll.
+  - `concat` sesuai urutan timeline; celah diisi video A-Roll (jika ada) atau frame hitam.
+  - `atrim` + `volume` + `afade` + `adelay` untuk audio, lalu `amix`.
+  - Teks/caption dan watermark dibuat sebagai file **ASS** (`ass` filter).
+- Progress dibaca dari `ffmpeg -progress pipe:1`.
+- File akhir disimpan di `storage/exports/<jobId>.mp4`.
+- File kedaluwarsa dibersihkan otomatis setiap jam berdasarkan `EXPORT_RETENTION_HOURS`; baris riwayat tetap disimpan dengan `file_path` dikosongkan.
+
+#### Error yang ditangani
+- `FFMPEG_NOT_FOUND` → FFmpeg tidak terpasang / tidak ada di PATH.
+- `CLIP_DOWNLOAD_FAILED` → klip B-Roll gagal diunduh.
+- `ASSET_FILE_MISSING` / `CLIP_SOURCE_MISSING` → sumber klip tidak ditemukan.
+- `DURATION_MISMATCH` → klip B-Roll melebihi durasi A-Roll.
+- `TIMELINE_OVERLAP` → klip B-Roll saling tumpang tindih.
+- `FFMPEG_RENDER_FAILED` → render gagal; stderr FFmpeg dicatat di log server dan user menerima pesan ramah + ID job.
 
 ### Admin Modul
 - `GET/POST/PUT/DELETE /admin/assets` - Manajemen Internal Assets lokal (DELETE ditolak 409 jika aset sedang terpasang di EDL)

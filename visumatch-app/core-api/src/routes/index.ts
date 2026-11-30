@@ -5,6 +5,7 @@ import {
   resendCodeHandler,
   loginHandler,
   meHandler,
+  upgradePremiumHandler,
 } from '../controllers/authController.js';
 import {
   createProjectHandler,
@@ -30,7 +31,29 @@ import {
   regenerateTimelineHandler,
   addLocalAssetTimelineHandler,
 } from '../controllers/timelineController.js';
-import { exportVideoHandler, getExportJobHandler, exportTimelineHandler } from '../controllers/exportController.js';
+import {
+  exportVideoHandler,
+  getExportJobHandler,
+  getExportJobsHandler,
+  downloadExportHandler,
+  getExportOptionsHandler,
+  exportTimelineHandler,
+} from '../controllers/exportController.js';
+import {
+  updateProfileHandler,
+  uploadAvatarHandler,
+  deleteAvatarHandler,
+  getAvatarHandler,
+  changePasswordHandler,
+  logoutAllHandler,
+  requestEmailChangeHandler,
+  verifyEmailChangeHandler,
+  cancelEmailChangeHandler,
+  getSubscriptionHandler,
+  cancelSubscriptionHandler,
+  deleteAccountHandler,
+} from '../controllers/accountController.js';
+import { getEditorStateHandler, saveEditorStateHandler } from '../controllers/editorStateController.js';
 import {
   getAssetsHandler,
   createAssetHandler,
@@ -39,7 +62,18 @@ import {
   getApiKeysHandler,
   createApiKeyHandler,
 } from '../controllers/adminController.js';
+import {
+  getPlansHandler,
+  getBillingConfigHandler,
+  checkoutHandler,
+  startTrialHandler,
+  listTransactionsHandler,
+  getTransactionHandler,
+  notificationHandler,
+  devSimulateHandler,
+} from '../controllers/billingController.js';
 import { authenticate, authorizeRole, checkProjectOwnership } from '../middlewares/auth.js';
+import { registerAiBrollRoutes } from './aiBrollRoutes.js';
 
 export async function appRoutes(app: FastifyInstance) {
   // Auth Routes
@@ -112,6 +146,13 @@ export async function appRoutes(app: FastifyInstance) {
                   username: { type: 'string' },
                   email: { type: 'string' },
                   role: { type: 'string' },
+                  plan: { type: 'string' },
+                  plan_expires_at: { type: ['string', 'null'] },
+                  avatar_updated_at: { type: ['string', 'null'] },
+                  pending_email: { type: ['string', 'null'] },
+                  has_pending_email: { type: 'boolean' },
+                  auto_renew: { type: 'boolean' },
+                  trial_used_at: { type: ['string', 'null'] },
                 },
               },
             },
@@ -189,6 +230,13 @@ export async function appRoutes(app: FastifyInstance) {
                   username: { type: 'string' },
                   email: { type: 'string' },
                   role: { type: 'string' },
+                  plan: { type: 'string' },
+                  plan_expires_at: { type: ['string', 'null'] },
+                  avatar_updated_at: { type: ['string', 'null'] },
+                  pending_email: { type: ['string', 'null'] },
+                  has_pending_email: { type: 'boolean' },
+                  auto_renew: { type: 'boolean' },
+                  trial_used_at: { type: ['string', 'null'] },
                 },
               },
             },
@@ -219,6 +267,13 @@ export async function appRoutes(app: FastifyInstance) {
                   username: { type: 'string' },
                   email: { type: 'string' },
                   role: { type: 'string' },
+                  plan: { type: 'string' },
+                  plan_expires_at: { type: ['string', 'null'] },
+                  avatar_updated_at: { type: ['string', 'null'] },
+                  pending_email: { type: ['string', 'null'] },
+                  has_pending_email: { type: 'boolean' },
+                  auto_renew: { type: 'boolean' },
+                  trial_used_at: { type: ['string', 'null'] },
                   created_at: { type: 'string' },
                 },
               },
@@ -228,6 +283,112 @@ export async function appRoutes(app: FastifyInstance) {
       },
     },
     meHandler
+  );
+
+  // Internal bypass: upgrade tanpa pembayaran khusus Admin.
+  // Creator wajib melalui checkout Midtrans + webhook.
+  app.post(
+    '/auth/upgrade-premium',
+    { preHandler: [authenticate, authorizeRole(['Admin'])] },
+    upgradePremiumHandler,
+  );
+  app.post(
+    '/auth/subscription/upgrade',
+    { preHandler: [authenticate, authorizeRole(['Admin'])] },
+    upgradePremiumHandler,
+  );
+
+  // Account settings (Creator & Admin)
+  app.patch('/auth/profile', { preHandler: [authenticate] }, updateProfileHandler);
+  app.post(
+    '/auth/avatar',
+    {
+      preHandler: [authenticate],
+      config: { rateLimit: { max: 20, timeWindow: '1 hour' } },
+    },
+    uploadAvatarHandler,
+  );
+  app.delete('/auth/avatar', { preHandler: [authenticate] }, deleteAvatarHandler);
+  app.get('/auth/me/avatar', { preHandler: [authenticate] }, getAvatarHandler);
+  app.post(
+    '/auth/change-password',
+    {
+      preHandler: [authenticate],
+      config: { rateLimit: { max: 5, timeWindow: '1 hour' } },
+    },
+    changePasswordHandler,
+  );
+  app.post('/auth/logout-all', { preHandler: [authenticate] }, logoutAllHandler);
+  app.post(
+    '/auth/change-email/request',
+    {
+      preHandler: [authenticate],
+      config: { rateLimit: { max: 5, timeWindow: '1 hour' } },
+    },
+    requestEmailChangeHandler,
+  );
+  app.post(
+    '/auth/change-email/verify',
+    {
+      preHandler: [authenticate],
+      config: { rateLimit: { max: 10, timeWindow: '10 minutes' } },
+    },
+    verifyEmailChangeHandler,
+  );
+  app.delete('/auth/change-email', { preHandler: [authenticate] }, cancelEmailChangeHandler);
+  app.get('/auth/subscription', { preHandler: [authenticate] }, getSubscriptionHandler);
+  app.post(
+    '/auth/subscription/cancel',
+    { preHandler: [authenticate, authorizeRole(['Creator'])] },
+    cancelSubscriptionHandler,
+  );
+  app.delete(
+    '/auth/account',
+    {
+      preHandler: [authenticate, authorizeRole(['Creator'])],
+      config: { rateLimit: { max: 5, timeWindow: '1 hour' } },
+    },
+    deleteAccountHandler,
+  );
+
+  // Billing & Premium (Midtrans sandbox)
+  app.get('/billing/plans', getPlansHandler);
+  app.get('/billing/config', { preHandler: [authenticate] }, getBillingConfigHandler);
+  app.post(
+    '/billing/checkout',
+    {
+      preHandler: [authenticate, authorizeRole(['Creator'])],
+      config: { rateLimit: { max: 10, timeWindow: '1 hour' } },
+    },
+    checkoutHandler,
+  );
+  app.post(
+    '/billing/trial',
+    {
+      preHandler: [authenticate, authorizeRole(['Creator'])],
+      config: { rateLimit: { max: 3, timeWindow: '1 hour' } },
+    },
+    startTrialHandler,
+  );
+  app.get(
+    '/billing/transactions',
+    { preHandler: [authenticate, authorizeRole(['Creator'])] },
+    listTransactionsHandler,
+  );
+  app.get(
+    '/billing/transactions/:orderId',
+    { preHandler: [authenticate, authorizeRole(['Creator'])] },
+    getTransactionHandler,
+  );
+  // Webhook publik dari Midtrans; keamanan lewat verifikasi signature.
+  app.post('/billing/notification', notificationHandler);
+  app.post(
+    '/billing/dev/simulate',
+    {
+      preHandler: [authenticate, authorizeRole(['Creator'])],
+      config: { rateLimit: { max: 60, timeWindow: '1 hour' } },
+    },
+    devSimulateHandler,
   );
 
   // Projects (Creator Only)
@@ -330,6 +491,10 @@ export async function appRoutes(app: FastifyInstance) {
   app.delete('/projects/:id', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, deleteProjectHandler);
   app.put('/projects/:id/ai-settings', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, updateAISettingsHandler);
 
+  // Editor state (audio track edits, fades) (Creator Only)
+  app.get('/projects/:id/editor-state', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, getEditorStateHandler);
+  app.put('/projects/:id/editor-state', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, saveEditorStateHandler);
+
   // Upload & Stream A-Roll (Creator Only)
   app.post('/projects/:id/aroll', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, uploadARollHandler);
   app.get(
@@ -431,8 +596,11 @@ export async function appRoutes(app: FastifyInstance) {
   app.post('/timeline/local-asset', { preHandler: [authenticate, authorizeRole(['Creator'])] }, addLocalAssetTimelineHandler);
 
   // Export (Creator Only)
+  app.get('/projects/:id/export/options', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, getExportOptionsHandler);
   app.post('/projects/:id/export/video', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, exportVideoHandler);
+  app.get('/projects/:id/exports', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, getExportJobsHandler);
   app.get('/exports/:jobId', { preHandler: [authenticate, authorizeRole(['Creator'])] }, getExportJobHandler);
+  app.get('/exports/:jobId/download', { preHandler: [authenticate, authorizeRole(['Creator'])] }, downloadExportHandler);
   app.get('/projects/:id/export/timeline', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, exportTimelineHandler);
 
   // Creator Assets Tab (Creator Only)
@@ -447,5 +615,10 @@ export async function appRoutes(app: FastifyInstance) {
   // Admin API Keys (Admin Only)
   app.get('/admin/api-keys', { preHandler: [authenticate, authorizeRole(['Admin'])] }, getApiKeysHandler);
   app.post('/admin/api-keys', { preHandler: [authenticate, authorizeRole(['Admin'])] }, createApiKeyHandler);
+
+  // Multimodal Audio-Context B-Roll Matcher (Creator Only)
+  registerAiBrollRoutes(app);
 }
+
+
 

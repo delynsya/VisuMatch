@@ -6,6 +6,8 @@ import VerifyEmail from '../views/VerifyEmail.vue'
 import Dashboard from '../views/Dashboard.vue'
 import Workspace from '../views/Workspace.vue'
 import Admin from '../views/Admin.vue'
+import Settings from '../views/Settings.vue'
+import Pricing from '../views/Pricing.vue'
 import { api } from '../api'
 
 const router = createRouter({
@@ -18,6 +20,8 @@ const router = createRouter({
     { path: '/dashboard', name: 'dashboard', component: Dashboard, meta: { requiresAuth: true, role: 'Creator' } },
     { path: '/workspace', name: 'workspace', component: Workspace, meta: { requiresAuth: true, role: 'Creator' } },
     { path: '/workspace/:id', name: 'workspace-detail', component: Workspace, meta: { requiresAuth: true, role: 'Creator' } },
+    { path: '/settings', name: 'settings', component: Settings, meta: { requiresAuth: true } },
+    { path: '/pricing', name: 'pricing', component: Pricing },
     { path: '/admin', name: 'admin', component: Admin, meta: { requiresAuth: true, role: 'Admin' } },
   ],
   // Otomatis scroll ke atas setiap kali pindah halaman

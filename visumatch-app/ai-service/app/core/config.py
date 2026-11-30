@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     WHISPER_COMPUTE_TYPE: str = "default"
     MAX_CONCURRENT_TRANSCRIBE: int = 2
     MOCK_MODE: bool = False
+    # Enable verbose audio-context B-Roll diagnostics (title/mood/prompt/query).
+    BROLL_DEBUG: bool = False
 
     model_config = SettingsConfigDict(
         env_file=".env",

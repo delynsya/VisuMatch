@@ -103,3 +103,67 @@ export const createApiKeySchema = z.object({
 export const exportTimelineSchema = z.object({
   format: z.enum(['xml', 'edl']).default('xml'),
 });
+
+export const exportVideoSchema = z.object({
+  resolution: z.enum(['720p', '1080p']),
+  file_name: z.string().trim().min(1, 'Nama file wajib diisi').max(120, 'Nama file maksimal 120 karakter').optional(),
+  format: z.literal('mp4').default('mp4'),
+});
+
+const strongPasswordSchema = z
+  .string()
+  .min(8, 'Kata sandi minimal 8 karakter')
+  .max(128, 'Kata sandi maksimal 128 karakter')
+  .regex(/^(?=.*[a-zA-Z])(?=.*\d)/, 'Kata sandi harus memuat kombinasi huruf dan angka');
+
+export const updateProfileSchema = z.object({
+  username: z
+    .string()
+    .trim()
+    .min(3, 'Username minimal 3 karakter')
+    .max(50, 'Username maksimal 50 karakter')
+    .regex(/^[a-zA-Z0-9_]+$/, 'Username hanya boleh berisi huruf, angka, atau garis bawah'),
+});
+
+export const changePasswordSchema = z.object({
+  current_password: z.string().min(1, 'Kata sandi saat ini wajib diisi'),
+  new_password: strongPasswordSchema,
+});
+
+export const changeEmailRequestSchema = z.object({
+  new_email: z.string().trim().email('Format email tidak valid').max(255),
+});
+
+export const changeEmailVerifySchema = z.object({
+  code: z.string().trim().regex(/^\d{6}$/, 'Kode verifikasi harus 6 digit angka'),
+});
+
+export const deleteAccountSchema = z.object({
+  password: z.string().min(1, 'Kata sandi wajib diisi'),
+});
+
+export const billingCheckoutSchema = z.object({
+  months: z.number().int().refine((value) => [1, 2, 3].includes(value), {
+    message: 'Durasi paket harus 1, 2, atau 3 bulan',
+  }),
+  auto_renew: z.boolean().default(false),
+});
+
+const midtransAmount = z.union([z.string(), z.number()]).transform((value) => String(value));
+
+export const billingNotificationSchema = z.object({
+  order_id: z.string().min(1).max(64),
+  status_code: z.union([z.string(), z.number()]).transform((value) => String(value)),
+  gross_amount: midtransAmount,
+  signature_key: z.string().min(1),
+  transaction_status: z.string().min(1),
+  fraud_status: z.string().optional().nullable(),
+  transaction_id: z.string().optional().nullable(),
+  payment_type: z.string().optional().nullable(),
+});
+
+export const billingSimulateSchema = z.object({
+  order_id: z.string().min(1).max(64),
+  transaction_status: z.enum(['settlement', 'capture', 'pending', 'deny', 'expire', 'cancel', 'failure']),
+  fraud_status: z.enum(['accept', 'challenge', 'deny']).optional(),
+});

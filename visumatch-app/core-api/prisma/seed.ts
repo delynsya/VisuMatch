@@ -1,4 +1,4 @@
-import { PrismaClient, Role } from '@prisma/client';
+import { PrismaClient, Role, Plan } from '@prisma/client';
 import bcrypt from 'bcrypt';
 import { config } from '../src/config/env.js';
 
@@ -34,16 +34,36 @@ async function main() {
       update: {
         email: 'creator@visumatch.local',
         email_verified_at: now,
+        plan: Plan.free,
       },
       create: {
         username: 'creator',
         email: 'creator@visumatch.local',
         password_hash: passwordHash,
         role: Role.Creator,
+        plan: Plan.free,
         email_verified_at: now,
       },
     });
-    console.log('Seeded Creator:', creator.username);
+    console.log('Seeded Creator (free):', creator.username);
+
+    const premium = await prisma.users.upsert({
+      where: { username: 'premium' },
+      update: {
+        email: 'premium@visumatch.local',
+        email_verified_at: now,
+        plan: Plan.premium,
+      },
+      create: {
+        username: 'premium',
+        email: 'premium@visumatch.local',
+        password_hash: passwordHash,
+        role: Role.Creator,
+        plan: Plan.premium,
+        email_verified_at: now,
+      },
+    });
+    console.log('Seeded Creator (premium):', premium.username);
   } else {
     // Production: only seed if ADMIN_USERNAME, ADMIN_EMAIL, and ADMIN_PASSWORD are provided
     if (config.adminUsername && config.adminEmail && config.adminPassword) {

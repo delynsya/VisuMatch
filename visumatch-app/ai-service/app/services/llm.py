@@ -43,6 +43,21 @@ class BaseLLMService(ABC):
     ) -> dict:
         pass
 
+    @abstractmethod
+    async def analyze_audio_context(
+        self,
+        song_title: Optional[str],
+        artist: Optional[str],
+        genre: Optional[str],
+        context_hint: Optional[str],
+        transcript: Optional[str],
+        duration: float,
+        language: str,
+        aspect_ratio: str,
+        api_key: str
+    ) -> dict:
+        pass
+
 
 def _strip_json_codeblock(text: str) -> str:
     text = text.strip()
@@ -202,3 +217,226 @@ Output ONLY valid JSON:
             "search_query_en": str(data.get("search_query_en", "")).strip(),
             "tokens": [str(t).strip() for t in data.get("tokens", []) if str(t).strip()]
         }
+
+    async def analyze_audio_context(
+        self,
+        song_title: Optional[str],
+        artist: Optional[str],
+        genre: Optional[str],
+        context_hint: Optional[str],
+        transcript: Optional[str],
+        duration: float,
+        language: str,
+        aspect_ratio: str,
+        api_key: str,
+        mood_hint: Optional[str] = None,
+        range_start: float = 0.0,
+        range_end: Optional[float] = None,
+        max_clips: int = 12,
+        min_clip_duration: float = 3.0,
+        max_clip_duration: float = 6.0,
+    ) -> dict:
+        window_start = max(0.0, float(range_start or 0.0))
+        window_end = float(range_end) if range_end is not None else float(duration)
+        window_end = max(window_start + 0.5, min(window_end, float(duration)))
+        window_length = window_end - window_start
+
+        payload = {
+            "song_title": song_title,
+            "artist": artist,
+            "genre": genre,
+            "context_hint": context_hint,
+            "mood_hint": mood_hint,
+            "transcript": transcript,
+            "duration": round(window_length, 2),
+            "range_start": round(window_start, 2),
+            "range_end": round(window_end, 2),
+            "max_clips": max_clips,
+            "min_clip_duration": min_clip_duration,
+            "max_clip_duration": max_clip_duration,
+            "language": language,
+            "aspect_ratio": aspect_ratio,
+        }
+
+        prompt = f"""
+You are a cinematic music-video editor AI that plans stock B-roll for a timeline.
+
+Analyze the audio context below and decide what should appear on screen.
+
+SOURCE PRIORITY (strict):
+1. 'song_title' and 'mood_hint' are the STRONGEST signals. If the title references a
+   place, activity or theme (for example "Tokyo Drift"), every clip MUST match that theme
+   (car racing, drift, street racing, night city, neon roads, speed).
+2. 'genre', 'artist' and 'context_hint' reinforce the theme.
+3. 'transcript' (lyrics) is only ONE source. Use it only when it explicitly describes
+   concrete visuals. If the lyrics are generic, repetitive or do not mention visuals,
+   IGNORE them and follow the title + mood.
+4. NEVER fall back to generic nature/landscape footage unless the title, mood or lyrics
+   explicitly indicate nature.
+
+Audio context JSON:
+{json.dumps(payload, ensure_ascii=False)}
+
+Rules:
+1. Plan ONLY the requested window: first segment MUST start at {window_start} and the last MUST end at {window_end}.
+2. Produce at most {max_clips} consecutive clips. Each clip MUST be between {min_clip_duration} and {max_clip_duration} seconds.
+3. No gaps and no overlaps between segments. Do NOT plan outside the window.
+4. For each segment return 'keywords': an array of 3-6 CONCRETE English stock-footage
+   search terms (objects, places, actions, e.g. ["drift car", "night street", "neon city"]).
+   No abstract words, no feelings, no single vague nouns.
+5. 'search_query' MUST be in English, 2-6 words, built from the keywords and highly
+   searchable on Pexels/Pixabay (e.g. "drift car night street", "tokyo neon street").
+6. 'mood' is a short tag of 1-3 words (e.g. "high energy", "neon night", "melancholic").
+7. 'reason' is a short explanation of why the clip fits the audio at that timestamp.
+8. Output ONLY a valid JSON object, no markdown code blocks, matching this schema:
+{{
+  "overall_mood": "string",
+  "bpm_estimate": 128,
+  "segments": [
+    {{
+      "start": 0.0,
+      "end": 4.2,
+      "keywords": ["concrete term", "concrete term", "concrete term"],
+      "search_query": "english cinematic query",
+      "mood": "short mood",
+      "reason": "why this clip fits"
+    }}
+  ]
+}}
+"""
+
+        logger.debug("final audio-context prompt sent to model:\n%s", prompt)
+
+        raw_response = await self._generate_content_async(api_key, prompt, timeout=45.0)
+        logger.debug("raw audio-context model response:\n%s", raw_response)
+        cleaned = _strip_json_codeblock(raw_response)
+
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            retry_prompt = f"Fix this invalid JSON and return ONLY a valid JSON object:\n{cleaned}"
+            raw_response2 = await self._generate_content_async(api_key, retry_prompt, timeout=20.0)
+            logger.debug("raw audio-context model response (retry):\n%s", raw_response2)
+            parsed = json.loads(_strip_json_codeblock(raw_response2))
+
+        segments = _normalize_audio_segments(
+            parsed.get("segments", []),
+            duration,
+            window_start=window_start,
+            window_end=window_end,
+            max_clips=max_clips,
+            min_clip_duration=min_clip_duration,
+            max_clip_duration=max_clip_duration,
+        )
+        if not segments:
+            raise LLMUnavailableException("LLM returned an empty B-roll plan")
+
+        try:
+            bpm = int(round(float(parsed.get("bpm_estimate", 0))))
+        except (TypeError, ValueError):
+            bpm = 0
+        if bpm < 40 or bpm > 220:
+            bpm = 100
+
+        overall_mood = str(parsed.get("overall_mood", "")).strip()
+        if not overall_mood:
+            overall_mood = segments[0]["mood"] or "neutral"
+
+        return {
+            "overall_mood": overall_mood,
+            "bpm_estimate": bpm,
+            "segments": segments,
+        }
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+def _normalize_audio_segments(
+    raw_segments: list,
+    duration: float,
+    window_start: float = 0.0,
+    window_end: Optional[float] = None,
+    max_clips: int = 12,
+    min_clip_duration: float = 3.0,
+    max_clip_duration: float = 6.0,
+) -> list:
+    """Normalize LLM output into a bounded, gapless plan inside the window."""
+    safe_duration = float(duration) if duration and float(duration) > 0 else 30.0
+    start = max(0.0, min(float(window_start or 0.0), safe_duration))
+    end = float(window_end) if window_end is not None else safe_duration
+    end = max(start + 0.5, min(end, safe_duration))
+
+    prepared = []
+    for item in raw_segments or []:
+        try:
+            item_start = float(item.get("start", 0))
+            item_end = float(item.get("end", 0))
+        except (TypeError, ValueError):
+            continue
+        query = str(item.get("search_query", "")).strip()
+        mood = str(item.get("mood", "")).strip()
+        reason = str(item.get("reason", "")).strip()
+
+        raw_keywords = item.get("keywords", [])
+        keywords: List[str] = []
+        if isinstance(raw_keywords, list):
+            for keyword in raw_keywords:
+                cleaned_keyword = str(keyword).strip()[:80]
+                if cleaned_keyword:
+                    keywords.append(cleaned_keyword)
+            keywords = keywords[:6]
+
+        if not query and keywords:
+            query = " ".join(keywords[:3])[:100]
+
+        if not query:
+            continue
+        prepared.append({
+            "start": _clamp(item_start, start, end),
+            "end": _clamp(item_end, start, end),
+            "search_query": query,
+            "keywords": keywords,
+            "mood": mood,
+            "reason": reason,
+        })
+
+    prepared.sort(key=lambda s: s["start"])
+
+    def source_at(cursor: float):
+        for item in prepared:
+            if item["start"] <= cursor < item["end"]:
+                return item
+        preceding = [item for item in prepared if item["start"] <= cursor]
+        if preceding:
+            return preceding[-1]
+        return prepared[0] if prepared else None
+
+    limit = max(1, int(max_clips))
+    low = max(0.5, float(min_clip_duration))
+    high = max(low, float(max_clip_duration))
+    desired = min(max((end - start) / limit, low), high)
+
+    result = []
+    cursor = start
+    index = 0
+    while cursor < end - 0.05 and len(result) < limit:
+        stop = min(cursor + desired, end)
+        if end - stop < 1.0:
+            stop = end
+        if stop - cursor < 0.5:
+            break
+        source = source_at(cursor)
+        result.append({
+            "start": round(cursor, 2),
+            "end": round(stop, 2),
+            "search_query": source["search_query"] if source else "cinematic b roll",
+            "keywords": source["keywords"] if source else [],
+            "mood": source["mood"] if source else "neutral",
+            "reason": source["reason"] if source else "Window plan",
+        })
+        cursor = stop
+        index += 1
+
+    return result

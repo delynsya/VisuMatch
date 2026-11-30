@@ -11,14 +11,22 @@ const route = useRoute()
 const hideFooter = computed(() => {
   return ['workspace', 'workspace-detail', 'admin'].includes(route.name)
 })
+
+// Workspace memakai TopBar editor sendiri (tanpa Navbar global)
+const hideNavbar = computed(() => {
+  return ['workspace', 'workspace-detail'].includes(route.name)
+})
 </script>
 
 <template>
   <div class="min-h-screen bg-well flex flex-col font-sans text-ink">
-    <Navbar />
+    <Navbar v-if="!hideNavbar" />
     
     <!-- Global Toast Container -->
-    <div class="fixed top-5 right-5 z-[9999] flex flex-col gap-2.5 max-w-md pointer-events-none">
+    <div
+      class="fixed right-5 z-[9999] flex flex-col gap-2.5 max-w-md pointer-events-none"
+      :class="hideNavbar ? 'top-[68px]' : 'top-5'"
+    >
       <div
         v-for="toast in toastState.items"
         :key="toast.id"

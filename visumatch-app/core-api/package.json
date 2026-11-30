@@ -25,6 +25,7 @@
     "dotenv": "^16.4.5",
     "fastify": "^4.27.0",
     "jsonwebtoken": "^9.0.2",
+    "music-metadata": "^12.8.1",
     "nodemailer": "^10.2.1",
     "pino": "^9.1.0",
     "pino-pretty": "^11.1.0",

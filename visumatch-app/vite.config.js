@@ -17,4 +17,14 @@ export default defineConfig({
       '@': fileURLToPath(new URL('./src', import.meta.url))
     },
   },
+  server: {
+    watch: {
+      ignored: [
+        '**/storage/**',
+        '**/dist/**',
+        '**/core-api/**',
+        '**/ai-service/**',
+      ],
+    },
+  },
 })

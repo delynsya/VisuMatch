@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Depends, Header
@@ -9,6 +10,8 @@ from app.core.errors import (
 )
 from app.core.security import verify_internal_token
 from app.schemas.api_models import (
+    AudioContextRequest,
+    AudioContextResponse,
     ExtractedKeyword,
     KeywordExtractRequest,
     KeywordExtractResponse,
@@ -19,11 +22,13 @@ from app.schemas.api_models import (
     TranscribeRequest,
     TranscribeResponse
 )
+from app.services.audio_context import build_fallback_plan
 from app.services.llm import GeminiLLMService
 from app.services.nlp import clean_and_tokenize, extract_fallback_keywords
 from app.services.stt import FasterWhisperSTTService
 
 router = APIRouter(prefix="/v1", dependencies=[Depends(verify_internal_token)])
+logger = logging.getLogger("ai_service.api.routes")
 
 stt_service = FasterWhisperSTTService()
 llm_service = GeminiLLMService()
@@ -147,3 +152,84 @@ async def normalize_query_endpoint(
         search_query_en=search_en,
         tokens=tokens if tokens else [req.query]
     )
+
+
+@router.post("/audio/context-segments", response_model=AudioContextResponse)
+async def audio_context_segments_endpoint(
+    req: AudioContextRequest,
+    x_llm_api_key: Optional[str] = Header(default=None, alias="X-LLM-Api-Key")
+):
+    """Plan cinematic B-roll segments from song metadata, lyrics and mood.
+
+    The endpoint is resilient by design:
+    - With an LLM key it asks Gemini for a structured JSON plan.
+    - Without a key (or when the LLM fails) it falls back to a deterministic
+      mood-based plan so instrumental songs still produce useful clips.
+    """
+    logger.debug(
+        "audio-context payload received: song_title=%r artist=%r genre=%r "
+        "context_hint=%r mood_hint=%r transcript_len=%s duration=%s range=%s-%s "
+        "max_clips=%s clip_len=%s-%s language=%r aspect_ratio=%r llm_key=%s",
+        req.song_title,
+        req.artist,
+        req.genre,
+        req.context_hint,
+        req.mood_hint,
+        len(req.transcript or ""),
+        req.duration,
+        req.range_start,
+        req.range_end,
+        req.max_clips,
+        req.min_clip_duration,
+        req.max_clip_duration,
+        req.language,
+        req.aspect_ratio,
+        bool(x_llm_api_key),
+    )
+
+    if x_llm_api_key:
+        try:
+            result = await llm_service.analyze_audio_context(
+                song_title=req.song_title,
+                artist=req.artist,
+                genre=req.genre,
+                context_hint=req.context_hint,
+                transcript=req.transcript,
+                duration=req.duration,
+                language=req.language,
+                aspect_ratio=req.aspect_ratio,
+                api_key=x_llm_api_key,
+                mood_hint=req.mood_hint,
+                range_start=req.range_start,
+                range_end=req.range_end,
+                max_clips=req.max_clips,
+                min_clip_duration=req.min_clip_duration,
+                max_clip_duration=req.max_clip_duration,
+            )
+            return AudioContextResponse(source="llm", **result)
+        except InvalidLLMKeyException:
+            raise
+        except Exception:
+            # LLM unavailable / rate limited -> graceful fallback
+            pass
+
+    fallback = build_fallback_plan(
+        song_title=req.song_title,
+        artist=req.artist,
+        genre=req.genre,
+        context_hint=req.context_hint,
+        transcript=req.transcript,
+        duration=req.duration,
+        mood_hint=req.mood_hint,
+        range_start=req.range_start,
+        range_end=req.range_end,
+        max_clips=req.max_clips,
+        min_clip_duration=req.min_clip_duration,
+        max_clip_duration=req.max_clip_duration,
+    )
+    logger.debug(
+        "audio-context fallback plan active: mood=%r queries=%r",
+        fallback.get("overall_mood"),
+        [segment.get("search_query") for segment in fallback.get("segments", [])],
+    )
+    return AudioContextResponse(source="fallback", **fallback)

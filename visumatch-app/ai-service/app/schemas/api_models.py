@@ -85,3 +85,37 @@ class QueryNormalizeResponse(BaseModel):
     source: Literal["llm", "fallback"]
     search_query_en: str
     tokens: List[str]
+
+
+# Multimodal Audio-Context B-Roll Schemas
+class AudioContextRequest(BaseModel):
+    song_title: Optional[str] = Field(default=None, max_length=255)
+    artist: Optional[str] = Field(default=None, max_length=255)
+    genre: Optional[str] = Field(default=None, max_length=100)
+    context_hint: Optional[str] = Field(default=None, max_length=500)
+    mood_hint: Optional[str] = Field(default=None, max_length=100)
+    transcript: Optional[str] = Field(default=None, max_length=20000)
+    duration: float = Field(default=30.0, gt=0, le=3600)
+    language: str = Field(default="id")
+    aspect_ratio: str = Field(default="16:9")
+    range_start: float = Field(default=0.0, ge=0, le=3600)
+    range_end: Optional[float] = Field(default=None, ge=0, le=3600)
+    max_clips: int = Field(default=12, ge=1, le=60)
+    min_clip_duration: float = Field(default=3.0, ge=1.0, le=20)
+    max_clip_duration: float = Field(default=6.0, ge=2.0, le=30)
+
+
+class AudioContextSegment(BaseModel):
+    start: float
+    end: float
+    search_query: str
+    keywords: List[str] = Field(default_factory=list)
+    mood: str
+    reason: str
+
+
+class AudioContextResponse(BaseModel):
+    source: Literal["llm", "fallback"]
+    overall_mood: str
+    bpm_estimate: int
+    segments: List[AudioContextSegment]

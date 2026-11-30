@@ -1,7 +1,9 @@
+import path from 'path';
 import { prisma } from '../utils/prisma.js';
 import { aiClient } from '../integrations/aiClient.js';
-import { dynamicExternalSearchProvider } from '../integrations/externalSearchProvider.js';
 import { decrypt } from '../utils/crypto.js';
+import { config } from '../config/env.js';
+import { debugLog } from '../utils/debugLog.js';
 
 export class PipelineService {
   async getLlmApiKey(): Promise<string | undefined> {
@@ -47,114 +49,41 @@ export class PipelineService {
 
       const media = project.media_aroll[0];
       const language = project.ai_settings?.language || 'id';
-      const sensitivityLevel = project.ai_settings?.sensitivity_level || 3;
-      const llmKey = await this.getLlmApiKey();
+      const aspectRatio =
+        project.resolution === '720p' ? '9:16' : project.resolution === '1:1' ? '1:1' : '16:9';
 
-      // ==========================================
-      // STAGE 1: TRANSCRIBE
-      // ==========================================
-      await setStatus('transcribe', 'processing');
-      const transcribeRes = await aiClient.transcribe(media.file_path, language);
-
-      // Save Transcripts
-      await prisma.transcripts.deleteMany({ where: { media_id: media.media_id } });
-      const createdTranscripts = [];
-      for (const seg of transcribeRes.segments) {
-        const tr = await prisma.transcripts.create({
-          data: {
-            media_id: media.media_id,
-            text_content: seg.text,
-            start_time: seg.start,
-            end_time: seg.end,
-          },
-        });
-        createdTranscripts.push({ ...tr, segmentIndex: createdTranscripts.length });
-      }
-
-      // ==========================================
-      // STAGE 2: KEYWORDS EXTRACTION
-      // ==========================================
-      await setStatus('keywords', 'processing');
-      const segmentsInput = createdTranscripts.map((t) => ({
-        start: t.start_time,
-        end: t.end_time,
-        text: t.text_content,
-      }));
-
-      const keywordsRes = await aiClient.extractKeywords(segmentsInput, language, sensitivityLevel, llmKey);
-
-      for (const kw of keywordsRes.keywords) {
-        const transcript = createdTranscripts[kw.segment_index] || createdTranscripts[0];
-        if (transcript) {
-          await prisma.extracted_Keywords.create({
-            data: {
-              transcript_id: transcript.transcript_id,
-              keyword: kw.keyword.slice(0, 50),
-            },
-          });
-        }
-      }
-
-      // ==========================================
-      // STAGE 3: FETCH B-ROLL
-      // ==========================================
-      await setStatus('fetch_broll', 'processing');
-      const externalBRolls = [];
-
-      for (const kw of keywordsRes.keywords) {
-        try {
-          const results = await dynamicExternalSearchProvider.search(kw.search_query_en || kw.keyword, 1, 3, 'landscape');
-          if (results.length > 0) {
-            const chosen = results[0];
-            const eb = await prisma.external_BRoll.create({
-              data: {
-                source_url: chosen.preview_url,
-                provider: chosen.provider || 'pexels',
-                search_query: kw.keyword.slice(0, 100),
-              },
-            });
-            externalBRolls.push({
-              b_roll_id: eb.b_roll_id,
-              start: kw.start,
-              end: kw.end,
-              duration: chosen.duration,
-            });
-          }
-        } catch (err) {
-          // If external provider fails or isn't configured, continue pipeline without crashing
-          console.warn(`Could not fetch B-Roll for keyword "${kw.keyword}":`, err);
-        }
-      }
-
-      // ==========================================
-      // STAGE 4: SYNC TIMELINE
-      // ==========================================
-      await setStatus('sync_timeline', 'processing');
-
-      // Clear existing auto B-Roll tracks on V2
-      await prisma.timeline_EDL.deleteMany({
-        where: {
-          project_id: projectId,
-          track_layer: 'V2',
-        },
+      debugLog('pipeline', 'runPipeline delegated to audio-context matcher (title + mood + lyrics)', {
+        projectId,
+        mediaFile: media.file_name,
+        mediaPath: media.file_path,
+        language,
+        aspectRatio,
       });
 
-      for (const broll of externalBRolls) {
-        const clipDuration = broll.end - broll.start > 0 ? broll.end - broll.start : (broll.duration || 5.0);
-        const endPos = Math.min(broll.start + clipDuration, media.duration || 9999);
+      // The upload flow now uses the multimodal audio-context matcher instead
+      // of the legacy transcribe -> keyword -> fetch chain (which could fall
+      // back to canned/mock nature keywords).
+      await setStatus('transcribe', 'processing');
+      const { audioContextMatcher } = await import('./audioContextMatcher.js');
+      const absoluteFilePath = path.resolve(config.storageRoot, media.file_path);
 
-        if (endPos > broll.start) {
-          await prisma.timeline_EDL.create({
-            data: {
-              project_id: projectId,
-              track_layer: 'V2',
-              start_pos: broll.start,
-              end_pos: endPos,
-              b_roll_id: broll.b_roll_id,
-            },
-          });
-        }
-      }
+      const result = await audioContextMatcher.match({
+        projectId,
+        absoluteFilePath,
+        relativeFilePath: media.file_path,
+        originalFileName: media.file_name,
+        aspectRatio,
+        durationHint: media.duration || 60,
+        language,
+      });
+
+      debugLog('pipeline', 'audio-context matcher finished', {
+        song_title: result.analysis.song_title,
+        mood: result.analysis.mood,
+        llm_source: result.analysis.llm_source,
+        segments: result.analysis.segments.length,
+        clips: result.clips.length,
+      });
 
       await setStatus('completed', 'completed');
     } catch (err: any) {
@@ -164,14 +93,17 @@ export class PipelineService {
   }
 
   // Trigger stages independently for manual endpoints
-  async runTranscribe(projectId: number): Promise<void> {
+  async runTranscribe(projectId: number, language?: string) {
     const project = await prisma.projects.findUnique({
       where: { project_id: projectId },
       include: { media_aroll: { orderBy: { uploaded_at: 'desc' }, take: 1 }, ai_settings: true },
     });
     if (!project || project.media_aroll.length === 0) throw new Error('A-Roll media not found');
     const media = project.media_aroll[0];
-    const res = await aiClient.transcribe(media.file_path, project.ai_settings?.language || 'id');
+    const res = await aiClient.transcribe(
+      media.file_path,
+      language || project.ai_settings?.language || 'id'
+    );
     
     await prisma.transcripts.deleteMany({ where: { media_id: media.media_id } });
     for (const seg of res.segments) {
@@ -184,6 +116,8 @@ export class PipelineService {
         },
       });
     }
+
+    return res;
   }
 
   async runExtractKeywords(projectId: number): Promise<void> {

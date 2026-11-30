@@ -41,7 +41,8 @@ export async function apiRequest(endpoint, options = {}) {
     if (
       contentType.includes('application/xml') ||
       contentType.includes('text/plain') ||
-      contentType.includes('application/octet-stream')
+      contentType.includes('application/octet-stream') ||
+      contentType.includes('video/')
     ) {
       if (!res.ok) {
         let errorMsg = `Request gagal dengan status ${res.status}`
@@ -123,6 +124,72 @@ export const api = {
   },
   getMe: () => apiRequest('/auth/me', { method: 'GET' }),
 
+  // Account settings
+  updateProfile: (username) =>
+    apiRequest('/auth/profile', {
+      method: 'PATCH',
+      body: JSON.stringify({ username }),
+    }),
+  uploadAvatar: (file) => {
+    const formData = new FormData()
+    formData.append('file', file)
+    return apiRequest('/auth/avatar', {
+      method: 'POST',
+      body: formData,
+    })
+  },
+  deleteAvatar: () => apiRequest('/auth/avatar', { method: 'DELETE' }),
+  changePassword: (currentPassword, newPassword) =>
+    apiRequest('/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({
+        current_password: currentPassword,
+        new_password: newPassword,
+      }),
+    }),
+  logoutAll: () => apiRequest('/auth/logout-all', { method: 'POST', body: JSON.stringify({}) }),
+  requestEmailChange: (newEmail) =>
+    apiRequest('/auth/change-email/request', {
+      method: 'POST',
+      body: JSON.stringify({ new_email: newEmail }),
+    }),
+  verifyEmailChange: (code) =>
+    apiRequest('/auth/change-email/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  cancelEmailChange: () => apiRequest('/auth/change-email', { method: 'DELETE' }),
+  getSubscription: () => apiRequest('/auth/subscription', { method: 'GET' }),
+  cancelSubscription: () =>
+    apiRequest('/auth/subscription/cancel', { method: 'POST', body: JSON.stringify({}) }),
+  deleteAccount: (password) =>
+    apiRequest('/auth/account', {
+      method: 'DELETE',
+      body: JSON.stringify({ password }),
+    }),
+
+  // Billing / Midtrans
+  getBillingPlans: () => apiRequest('/billing/plans', { method: 'GET' }),
+  getBillingConfig: () => apiRequest('/billing/config', { method: 'GET' }),
+  checkoutBilling: (months, autoRenew) =>
+    apiRequest('/billing/checkout', {
+      method: 'POST',
+      body: JSON.stringify({ months, auto_renew: autoRenew }),
+    }),
+  startPremiumTrial: () => apiRequest('/billing/trial', { method: 'POST', body: JSON.stringify({}) }),
+  getBillingTransactions: () => apiRequest('/billing/transactions', { method: 'GET' }),
+  getBillingTransaction: (orderId) =>
+    apiRequest(`/billing/transactions/${encodeURIComponent(orderId)}`, { method: 'GET' }),
+  simulateBilling: (orderId, transactionStatus, fraudStatus = 'accept') =>
+    apiRequest('/billing/dev/simulate', {
+      method: 'POST',
+      body: JSON.stringify({
+        order_id: orderId,
+        transaction_status: transactionStatus,
+        fraud_status: fraudStatus,
+      }),
+    }),
+
   // Projects
   getProjects: () => apiRequest('/projects', { method: 'GET' }),
   getProjectDetail: (id) => apiRequest(`/projects/${id}`, { method: 'GET' }),
@@ -146,6 +213,15 @@ export const api = {
       body: JSON.stringify(settings),
     }),
 
+  // Editor state (audio edits, fades)
+  getEditorState: (id) =>
+    apiRequest(`/projects/${id}/editor-state`, { method: 'GET' }),
+  saveEditorState: (id, state) =>
+    apiRequest(`/projects/${id}/editor-state`, {
+      method: 'PUT',
+      body: JSON.stringify(state),
+    }),
+
   // Upload A-Roll
   uploadARoll: (projectId, file) => {
     const formData = new FormData()
@@ -156,9 +232,21 @@ export const api = {
     })
   },
 
+  // Multimodal Audio-Context B-Roll Matcher
+  generateAutoBroll: (projectId, formData) =>
+    apiRequest(`/projects/${projectId}/auto-broll`, {
+      method: 'POST',
+      body: formData,
+    }),
+
   // Pipeline Status & Manual stages
   getPipelineStatus: (projectId) =>
     apiRequest(`/projects/${projectId}/pipeline-status`, { method: 'GET' }),
+  transcribe: (projectId, language = 'id') =>
+    apiRequest(`/projects/${projectId}/transcribe`, {
+      method: 'POST',
+      body: JSON.stringify({ language }),
+    }),
 
   // Timeline
   getTimeline: (projectId) =>
@@ -200,6 +288,18 @@ export const api = {
       method: 'GET',
     })
   },
+  getExportOptions: (projectId) =>
+    apiRequest(`/projects/${projectId}/export/options`, { method: 'GET' }),
+  startExport: (projectId, payload) =>
+    apiRequest(`/projects/${projectId}/export/video`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getExportJob: (jobId) => apiRequest(`/exports/${jobId}`, { method: 'GET' }),
+  getProjectExports: (projectId) =>
+    apiRequest(`/projects/${projectId}/exports`, { method: 'GET' }),
+  downloadExport: (jobId) =>
+    apiRequest(`/exports/${jobId}/download`, { method: 'GET' }),
 
   // Admin Assets
   getAssets: () => apiRequest('/assets', { method: 'GET' }),

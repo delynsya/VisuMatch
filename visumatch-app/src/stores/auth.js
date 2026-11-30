@@ -1,14 +1,35 @@
 import { ref, computed } from 'vue'
 import { api } from '../api'
+import { API_BASE_URL } from '../utils/media'
 
 const token = ref(localStorage.getItem('token') || '')
 const user = ref(JSON.parse(localStorage.getItem('user') || 'null'))
+
+const planIsActive = (userValue) => {
+  if (userValue?.plan !== 'premium') return false
+  const expiresAt = userValue?.plan_expires_at
+  if (!expiresAt) return true
+  const time = new Date(expiresAt).getTime()
+  return Number.isFinite(time) ? time > Date.now() : true
+}
 
 export function useAuth() {
   const isAuthenticated = computed(() => !!token.value)
   const role = computed(() => user.value?.role || localStorage.getItem('role') || '')
   const isAdmin = computed(() => role.value === 'Admin')
   const username = computed(() => user.value?.username || '')
+  const plan = computed(() => (planIsActive(user.value) ? 'premium' : 'free'))
+  const isPremium = computed(() => plan.value === 'premium')
+  const planExpiresAt = computed(() => user.value?.plan_expires_at || null)
+  const hasPendingEmail = computed(() => Boolean(user.value?.has_pending_email))
+
+  const avatarUrl = computed(() => {
+    const version = user.value?.avatar_updated_at
+    if (!version) return ''
+    const authToken = token.value || localStorage.getItem('token') || ''
+    const base = String(API_BASE_URL || '').replace(/\/$/, '')
+    return `${base}/auth/me/avatar?token=${encodeURIComponent(authToken)}&v=${encodeURIComponent(version)}`
+  })
 
   const setAuth = (tokenVal, userVal) => {
     token.value = tokenVal || ''
@@ -27,6 +48,31 @@ export function useAuth() {
       localStorage.removeItem('user')
       localStorage.removeItem('role')
     }
+  }
+
+  const updateUser = (userVal) => {
+    if (!userVal) return
+    setAuth(token.value || localStorage.getItem('token') || '', userVal)
+  }
+
+  const applyAuthResponse = (data) => {
+    if (!data?.user) return
+    setAuth(data.token || token.value || localStorage.getItem('token') || '', data.user)
+  }
+
+  const refreshProfile = async () => {
+    try {
+      const res = await api.getMe()
+      if (res?.user) {
+        updateUser(res.user)
+        return res.user
+      }
+    } catch (err) {
+      if (err?.status === 401) {
+        logout()
+      }
+    }
+    return null
   }
 
   const login = async (identifier, passwordInput) => {
@@ -87,8 +133,16 @@ export function useAuth() {
     role,
     isAdmin,
     username,
+    plan,
+    isPremium,
+    planExpiresAt,
+    hasPendingEmail,
+    avatarUrl,
     isAuthenticated,
     setAuth,
+    updateUser,
+    applyAuthResponse,
+    refreshProfile,
     login,
     logout,
     restoreSession,

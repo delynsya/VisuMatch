@@ -1,21 +1,28 @@
-import dotenv from 'dotenv';
+import 'dotenv/config';
 import path from 'path';
-
-dotenv.config({ override: true });
 
 const isProduction = process.env.NODE_ENV === 'production';
 
-const jwtSecret = process.env.JWT_SECRET || (isProduction ? '' : '370503792820872b02572a2de83fc2e95c520b0d80807e48712308a1e0ca9ddf');
-if (isProduction && !jwtSecret) {
-  throw new Error('JWT_SECRET must be defined when NODE_ENV=production');
+function required(name: string): string {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(
+      `${name} belum diisi. Salin .env.example ke .env lalu isi nilainya.`
+    );
+  }
+  return value;
 }
 
-const encryptionKey = process.env.ENCRYPTION_KEY || (isProduction ? '' : 'c092ad69ae09def51851688678ee9ae96185482e8362659dfdea3715f4b669d0');
-if (isProduction && !encryptionKey) {
-  throw new Error('ENCRYPTION_KEY must be defined when NODE_ENV=production');
-}
+const jwtSecret = required('JWT_SECRET');
+const encryptionKey = required('ENCRYPTION_KEY');
+const internalServiceToken = required('INTERNAL_SERVICE_TOKEN');
 
 const smtpPort = parseInt(process.env.SMTP_PORT || '587', 10);
+
+function positiveInt(raw: string | undefined, fallback: number): number {
+  const parsed = parseInt(raw || '', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
 
 export const config = {
   port: parseInt(process.env.PORT || '3000', 10),
@@ -25,7 +32,7 @@ export const config = {
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
   encryptionKey,
   aiServiceUrl: process.env.AI_SERVICE_URL || 'http://localhost:8001',
-  internalServiceToken: process.env.INTERNAL_SERVICE_TOKEN || 'visumatch-rahasia-2026-abc123xyz789',
+  internalServiceToken,
   mockAi: process.env.MOCK_AI === 'true',
   storageRoot: path.resolve(process.env.STORAGE_ROOT || '../storage'),
   corsOrigin: process.env.CORS_ORIGIN || '',
@@ -42,5 +49,32 @@ export const config = {
   adminUsername: process.env.ADMIN_USERNAME,
   adminEmail: process.env.ADMIN_EMAIL,
   adminPassword: process.env.ADMIN_PASSWORD,
+
+  // Video export (FFmpeg)
+  ffmpegPath: process.env.FFMPEG_PATH || 'ffmpeg',
+  ffprobePath: process.env.FFPROBE_PATH || 'ffprobe',
+  exportRetentionHours: positiveInt(process.env.EXPORT_RETENTION_HOURS, 6),
+  exportConcurrency: positiveInt(process.env.EXPORT_CONCURRENCY, 1),
+  exportWatermarkText: process.env.EXPORT_WATERMARK_TEXT || 'VisuMatch',
+  exportMaxDownloadBytes: positiveInt(process.env.EXPORT_MAX_DOWNLOAD_BYTES, 500 * 1024 * 1024),
+
+  // Plan limits
+  freeDailyExportLimit: positiveInt(process.env.FREE_DAILY_EXPORT_LIMIT, 3),
+  premiumDailyExportLimit: positiveInt(process.env.PREMIUM_DAILY_EXPORT_LIMIT, 30),
+  freeMaxProjects: positiveInt(process.env.FREE_MAX_PROJECTS, 5),
+  premiumMaxProjects: positiveInt(process.env.PREMIUM_MAX_PROJECTS, 50),
+  premiumTrialDays: positiveInt(process.env.PREMIUM_TRIAL_DAYS, 7),
+  expiryReminderDays: positiveInt(process.env.EXPIRY_REMINDER_DAYS, 3),
+
+  // Midtrans (sandbox)
+  midtransMock: process.env.MIDTRANS_MOCK !== 'false',
+  midtransMode: process.env.MIDTRANS_MODE || 'sandbox',
+  midtransServerKey: process.env.MIDTRANS_SERVER_KEY || '',
+  midtransClientKey: process.env.MIDTRANS_CLIENT_KEY || '',
+  midtransSnapUrl: process.env.MIDTRANS_SNAP_URL || 'https://app.sandbox.midtrans.com/snap/snap.js',
+  midtransApiBase: process.env.MIDTRANS_API_BASE || 'https://api.sandbox.midtrans.com',
+  midtransSnapBase: process.env.MIDTRANS_SNAP_BASE || 'https://app.sandbox.midtrans.com',
+  midtransVerifyStatus: process.env.MIDTRANS_VERIFY_STATUS !== 'false',
+  midtransExpiryMinutes: positiveInt(process.env.MIDTRANS_EXPIRY_MINUTES, 1440),
 };
 

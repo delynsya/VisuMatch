@@ -13,7 +13,42 @@ import {
 } from '../schemas/index.js';
 import { sendVerificationEmail, maskEmail } from '../integrations/mailer.js';
 
-async function createAndSendVerificationCode(userId: number, email: string): Promise<void> {
+export function serializeUser(user: {
+  user_id: number;
+  username: string;
+  email: string | null;
+  role: string;
+  plan: string;
+  plan_expires_at?: Date | null;
+  avatar_updated_at?: Date | null;
+  pending_email?: string | null;
+  auto_renew?: boolean;
+  trial_used_at?: Date | null;
+  created_at?: Date;
+}) {
+  return {
+    user_id: user.user_id,
+    username: user.username,
+    email: user.email,
+    role: user.role,
+    plan: user.plan,
+    plan_expires_at: user.plan_expires_at ?? null,
+    avatar_updated_at: user.avatar_updated_at ?? null,
+    pending_email: user.pending_email ?? null,
+    has_pending_email: Boolean(user.pending_email),
+    auto_renew: Boolean(user.auto_renew),
+    trial_used_at: user.trial_used_at ?? null,
+    created_at: user.created_at,
+  };
+}
+
+export { effectivePlan } from '../services/subscriptionService.js';
+
+export async function createAndSendVerificationCode(
+  userId: number,
+  email: string,
+  purpose = 'verify_email',
+): Promise<void> {
   const rawCode = crypto.randomInt(100000, 1000000).toString();
   const codeHash = await bcrypt.hash(rawCode, 10);
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes from now
@@ -22,7 +57,7 @@ async function createAndSendVerificationCode(userId: number, email: string): Pro
     data: {
       user_id: userId,
       code_hash: codeHash,
-      purpose: 'verify_email',
+      purpose,
       expires_at: expiresAt,
       attempts: 0,
     },
@@ -198,6 +233,7 @@ export async function verifyEmailHandler(request: FastifyRequest, reply: Fastify
       userId: updatedUser.user_id,
       username: updatedUser.username,
       role: updatedUser.role,
+      tv: updatedUser.token_version,
     },
     config.jwtSecret,
     { expiresIn: config.jwtExpiresIn as any }
@@ -205,12 +241,7 @@ export async function verifyEmailHandler(request: FastifyRequest, reply: Fastify
 
   return reply.send({
     token,
-    user: {
-      user_id: updatedUser.user_id,
-      username: updatedUser.username,
-      email: updatedUser.email,
-      role: updatedUser.role,
-    },
+    user: serializeUser(updatedUser),
   });
 }
 
@@ -293,6 +324,10 @@ export async function loginHandler(request: FastifyRequest, reply: FastifyReply)
     throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid username or password');
   }
 
+  if (!user.is_active) {
+    throw new AppError(403, 'ACCOUNT_INACTIVE', 'Akun ini sudah tidak aktif.');
+  }
+
   const isPasswordValid = await bcrypt.compare(password, user.password_hash);
   if (!isPasswordValid) {
     throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid username or password');
@@ -308,6 +343,7 @@ export async function loginHandler(request: FastifyRequest, reply: FastifyReply)
       userId: user.user_id,
       username: user.username,
       role: user.role,
+      tv: user.token_version,
     },
     config.jwtSecret,
     { expiresIn: config.jwtExpiresIn as any }
@@ -315,12 +351,45 @@ export async function loginHandler(request: FastifyRequest, reply: FastifyReply)
 
   return reply.send({
     token,
-    user: {
-      user_id: user.user_id,
-      username: user.username,
-      email: user.email,
-      role: user.role,
-    },
+    user: serializeUser(user),
+  });
+}
+
+export async function upgradePremiumHandler(request: FastifyRequest, reply: FastifyReply) {
+  if (!request.user) {
+    throw new AppError(401, 'UNAUTHORIZED', 'Not authenticated');
+  }
+
+  const user = await prisma.users.findUnique({
+    where: { user_id: request.user.userId },
+  });
+  if (!user) {
+    throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
+  }
+
+  // Premium tanpa tanggal berakhir dianggap lifetime dan tidak perlu diperpanjang.
+  if (user.plan === 'premium' && !user.plan_expires_at) {
+    return reply.send({
+      message: 'Akun sudah Premium',
+      user: serializeUser(user),
+    });
+  }
+
+  const now = Date.now();
+  const currentExpiry = user.plan_expires_at ? new Date(user.plan_expires_at).getTime() : 0;
+  const base = Math.max(now, currentExpiry);
+  const planExpiresAt = new Date(base + 30 * 24 * 60 * 60 * 1000);
+
+  const updated = await prisma.users.update({
+    where: { user_id: user.user_id },
+    data: { plan: 'premium', plan_expires_at: planExpiresAt },
+  });
+
+  request.log.info({ userId: updated.user_id, planExpiresAt }, 'User upgraded to Premium');
+
+  return reply.send({
+    message: 'Akun berhasil diupgrade ke Premium selama 30 hari. Ekspor 1080p tanpa watermark sekarang tersedia.',
+    user: serializeUser(updated),
   });
 }
 
@@ -336,6 +405,12 @@ export async function meHandler(request: FastifyRequest, reply: FastifyReply) {
       username: true,
       email: true,
       role: true,
+      plan: true,
+      plan_expires_at: true,
+      avatar_updated_at: true,
+      pending_email: true,
+      auto_renew: true,
+      trial_used_at: true,
       created_at: true,
     },
   });
@@ -345,13 +420,7 @@ export async function meHandler(request: FastifyRequest, reply: FastifyReply) {
   }
 
   return reply.send({
-    user: {
-      user_id: user.user_id,
-      username: user.username,
-      email: user.email,
-      role: user.role,
-      created_at: user.created_at,
-    },
+    user: serializeUser(user),
   });
 }
 

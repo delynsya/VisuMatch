@@ -3,6 +3,7 @@ import fs from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
 import { pipeline } from 'stream/promises';
+import { parseFile } from 'music-metadata';
 import { prisma } from '../utils/prisma.js';
 import { config } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
@@ -34,13 +35,23 @@ export async function uploadARollHandler(request: FastifyRequest, reply: Fastify
   // Relative path to storage root
   const relativeFilePath = `aroll/${projectId}/${sanitizedFilename}`;
 
-  // Estimate duration or default to 60.0s for mock/metadata
+  // Read the real duration so the timeline is not clamped to a placeholder.
+  let duration = 60.0;
+  try {
+    const metadata = await parseFile(destinationPath, { duration: true, skipCovers: true });
+    if (metadata.format.duration && metadata.format.duration > 0) {
+      duration = Number(metadata.format.duration.toFixed(2));
+    }
+  } catch {
+    // Unsupported/corrupt container -> keep the safe default.
+  }
+
   const media = await prisma.media_ARoll.create({
     data: {
       project_id: projectId,
       file_name: sanitizedFilename,
       file_path: relativeFilePath,
-      duration: 60.0,
+      duration,
     },
   });
 

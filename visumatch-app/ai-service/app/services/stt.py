@@ -103,9 +103,9 @@ class FasterWhisperSTTService(BaseSTTService):
                 duration=12.5,
                 language=language or "id",
                 segments=[
-                    TranscribeSegment(start=0.0, end=4.2, text="Halo semuanya selamat datang di video dokumenter keindahan pantai."),
-                    TranscribeSegment(start=4.5, end=8.0, text="Di sini kita bisa melihat anak-anak bermain pasir dan ombak laut."),
-                    TranscribeSegment(start=8.2, end=12.5, text="Matahari terbenam memberikan suasana sore yang sangat menenangkan.")
+                    TranscribeSegment(start=0.0, end=4.2, text="Mock transcription segment one."),
+                    TranscribeSegment(start=4.5, end=8.0, text="Mock transcription segment two."),
+                    TranscribeSegment(start=8.2, end=12.5, text="Mock transcription segment three.")
                 ]
             )
 

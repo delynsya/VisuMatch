@@ -13,18 +13,35 @@ enum Role {
   Creator
 }
 
+enum Plan {
+  free
+  premium
+}
+
 model Users {
   user_id            Int              @id @default(autoincrement())
   username           String           @unique @db.VarChar(50)
   email              String?          @unique @db.VarChar(255)
   password_hash      String           @db.VarChar(255)
   role               Role
+  plan               Plan             @default(free)
+  plan_expires_at    DateTime?        @db.DateTime(0)
+  avatar_path        String?          @db.VarChar(255)
+  avatar_updated_at  DateTime?        @db.DateTime(0)
+  pending_email      String?          @db.VarChar(255)
+  token_version      Int              @default(0)
+  is_active          Boolean          @default(true)
+  deleted_at         DateTime?        @db.DateTime(0)
+  auto_renew         Boolean          @default(false)
+  trial_used_at      DateTime?        @db.DateTime(0)
+  premium_expiry_notified_at DateTime? @db.DateTime(0)
   email_verified_at  DateTime?        @db.DateTime(0)
   created_at         DateTime         @default(now())
   
   projects           Projects[]
   assets             Internal_Assets[]
   email_verifications Email_Verifications[]
+  payment_transactions PaymentTransaction[]
 
   @@map("Users")
 }
@@ -59,12 +76,15 @@ model AI_Settings {
 }
 
 model Media_ARoll {
-  media_id    Int           @id @default(autoincrement())
-  project_id  Int
-  file_name   String        @db.VarChar(255)
-  file_path   String        @db.VarChar(500)
-  duration    Float
-  uploaded_at DateTime      @default(now())
+  media_id             Int           @id @default(autoincrement())
+  project_id           Int
+  file_name            String        @db.VarChar(255)
+  file_path            String        @db.VarChar(500)
+  duration             Float
+  detected_song_title  String?       @db.VarChar(255)
+  detected_mood        String?       @db.VarChar(100)
+  bpm_tempo            Float?
+  uploaded_at          DateTime      @default(now())
 
   project     Projects      @relation(fields: [project_id], references: [project_id], onDelete: Cascade)
   transcripts Transcripts[]
@@ -96,10 +116,13 @@ model Extracted_Keywords {
 }
 
 model External_BRoll {
-  b_roll_id    Int            @id @default(autoincrement())
-  source_url   String         @db.VarChar(500)
-  provider     String         @db.VarChar(50)
-  search_query String         @db.VarChar(100)
+  b_roll_id     Int            @id @default(autoincrement())
+  source_url    String         @db.VarChar(500)
+  provider      String         @db.VarChar(50)
+  search_query  String         @db.VarChar(100)
+  mood          String?        @db.VarChar(100)
+  thumbnail_url String?        @db.VarChar(500)
+  duration      Float?
 
   timelines    Timeline_EDL[]
 
@@ -168,19 +191,55 @@ model Email_Verifications {
 }
 
 model ExportJob {
-  job_id      Int      @id @default(autoincrement())
-  project_id  Int
-  type        String   @db.VarChar(20)
-  resolution  String   @db.VarChar(20)
-  bitrate     String   @db.VarChar(20)
-  status      String   @db.VarChar(20)
-  progress    Float    @default(0)
-  file_path   String?  @db.VarChar(500)
-  created_at  DateTime @default(now())
+  job_id        Int       @id @default(autoincrement())
+  project_id    Int
+  type          String    @db.VarChar(20)
+  resolution    String    @db.VarChar(20)
+  ratio         String?   @db.VarChar(10)
+  bitrate       String    @db.VarChar(20)
+  status        String    @db.VarChar(20)
+  progress      Float     @default(0)
+  file_name     String?   @db.VarChar(255)
+  file_path     String?   @db.VarChar(500)
+  watermark     Boolean   @default(false)
+  error_message String?   @db.Text
+  created_at    DateTime  @default(now())
+  updated_at    DateTime  @updatedAt
+  completed_at  DateTime?
+  expires_at    DateTime?
 
-  project     Projects @relation(fields: [project_id], references: [project_id], onDelete: Cascade)
+  project       Projects  @relation(fields: [project_id], references: [project_id], onDelete: Cascade)
 
   @@map("ExportJob")
+}
+
+model PaymentTransaction {
+  transaction_id          Int       @id @default(autoincrement())
+  order_id                String    @unique @db.VarChar(64)
+  user_id                 Int
+  kind                    String    @db.VarChar(20) // purchase, trial, renewal
+  plan                    String    @db.VarChar(20) // premium
+  duration_months         Int       @default(1)
+  amount                  Int
+  currency                String    @default("IDR") @db.VarChar(10)
+  status                  String    @db.VarChar(20) // pending, paid, failed, expired, cancelled
+  midtrans_transaction_id String?   @db.VarChar(100)
+  payment_type            String?   @db.VarChar(50)
+  snap_token              String?   @db.VarChar(255)
+  snap_redirect_url       String?   @db.VarChar(500)
+  gross_amount            Int?
+  raw_status              String?   @db.VarChar(50)
+  auto_renew              Boolean   @default(false)
+  created_at              DateTime  @default(now())
+  updated_at              DateTime  @updatedAt
+  paid_at                 DateTime?
+  expires_at              DateTime?
+
+  user                    Users     @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@index([user_id])
+  @@index([status])
+  @@map("PaymentTransaction")
 }
 
 model PipelineStatus {

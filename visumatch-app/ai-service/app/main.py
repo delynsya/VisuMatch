@@ -9,7 +9,7 @@ from app.core.errors import ServiceException
 from app.schemas.api_models import HealthResponse
 
 logging.basicConfig(
-    level=logging.INFO,
+    level=logging.DEBUG if settings.BROLL_DEBUG else logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s - %(message)s"
 )
 logger = logging.getLogger("ai_service")

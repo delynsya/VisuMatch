@@ -1,7 +1,7 @@
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter, RouterLink } from 'vue-router'
-import { Zap, X } from 'lucide-vue-next'
+import { ChevronDown, LogOut, Settings as SettingsIcon, Zap } from 'lucide-vue-next'
 import logoImage from '../assets/Logo.png'
 import { useAuth } from '../stores/auth'
 
@@ -12,7 +12,25 @@ const isAppMode = computed(() => {
   return auth.isAuthenticated.value
 })
 
-const showUpgradeModal = ref(false)
+const isMenuOpen = ref(false)
+const menuRef = ref(null)
+
+const avatarInitial = computed(() => {
+  const name = auth.username.value || ''
+  return name.charAt(0).toUpperCase() || '?'
+})
+
+const expiryDays = computed(() => {
+  const expiresAt = auth.user.value?.plan_expires_at
+  if (!expiresAt || !auth.isPremium.value) return null
+  const time = new Date(expiresAt).getTime()
+  if (!Number.isFinite(time)) return null
+  return Math.max(0, Math.ceil((time - Date.now()) / (24 * 60 * 60 * 1000)))
+})
+
+const showExpiryBanner = computed(
+  () => expiryDays.value !== null && expiryDays.value <= 3,
+)
 
 // Tujuan logo berdasarkan status dan peran
 const logoDestination = computed(() => {
@@ -21,9 +39,20 @@ const logoDestination = computed(() => {
 })
 
 const handleLogout = () => {
+  isMenuOpen.value = false
   auth.logout()
   router.push('/login')
 }
+
+const handleClickOutside = (event) => {
+  if (!isMenuOpen.value) return
+  if (menuRef.value && !menuRef.value.contains(event.target)) {
+    isMenuOpen.value = false
+  }
+}
+
+onMounted(() => document.addEventListener('click', handleClickOutside))
+onUnmounted(() => document.removeEventListener('click', handleClickOutside))
 </script>
 
 <template>
@@ -59,20 +88,20 @@ const handleLogout = () => {
             Dashboard
           </RouterLink>
 
-          <!-- Paket Free (Teks Biasa) -->
+          <!-- Paket saat ini -->
           <span class="text-mist hidden md:inline select-none">
-            Paket Free
+            {{ auth.isPremium.value ? 'Paket Premium' : 'Paket Free' }}
           </span>
 
-          <!-- Tombol Upgrade ke Pro: tombol solid berlatar ink (terang) dengan teks bay, tinggi 44px, ikon Zap di kiri teks -->
-          <button 
-            type="button"
-            @click="showUpgradeModal = true"
+          <!-- Tombol Upgrade ke Pro -->
+          <RouterLink
+            v-if="!auth.isPremium.value"
+            to="/pricing"
             class="h-[44px] px-3 sm:px-4 bg-ink hover:bg-mist text-bay font-medium rounded-sm flex items-center gap-1.5 sm:gap-2 transition-colors cursor-pointer text-sm sm:text-base whitespace-nowrap"
           >
             <Zap :size="18" class="text-bay flex-shrink-0" />
             <span>Upgrade ke Pro</span>
-          </button>
+          </RouterLink>
         </template>
 
         <!-- Menu Admin -->
@@ -88,19 +117,61 @@ const handleLogout = () => {
 
         <span class="w-[1px] h-5 bg-edge mx-1" aria-hidden="true"></span>
 
-        <!-- Nama Pengguna -->
-        <span class="text-ink font-mono tabular-nums text-sm sm:text-base hidden sm:inline">
-          {{ auth.username.value }}
-        </span>
+        <!-- Menu Avatar -->
+        <div ref="menuRef" class="relative">
+          <button
+            type="button"
+            class="flex h-[44px] items-center gap-2 rounded-sm border border-transparent px-1.5 text-sm text-ink transition-colors hover:border-edge hover:bg-well"
+            :aria-expanded="isMenuOpen"
+            aria-haspopup="menu"
+            @click.stop="isMenuOpen = !isMenuOpen"
+          >
+            <span class="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full border border-edge bg-raise text-xs font-semibold text-ink">
+              <img
+                v-if="auth.avatarUrl.value"
+                :src="auth.avatarUrl.value"
+                alt="Foto profil"
+                class="h-full w-full object-cover"
+              />
+              <span v-else>{{ avatarInitial }}</span>
+            </span>
+            <span class="hidden font-mono text-sm tabular-nums sm:inline">
+              {{ auth.username.value }}
+            </span>
+            <ChevronDown class="h-4 w-4 shrink-0 text-mist transition-transform" :class="{ 'rotate-180': isMenuOpen }" />
+          </button>
 
-        <!-- Tombol Keluar (berbentuk tombol bertepi, tinggi minimal 44px) -->
-        <button 
-          type="button"
-          @click="handleLogout" 
-          class="h-[44px] min-w-[44px] px-3 sm:px-4 bg-well hover:bg-edge text-mist hover:text-ink rounded-sm border border-edge transition-colors cursor-pointer text-sm sm:text-base flex items-center justify-center whitespace-nowrap"
-        >
-          Keluar
-        </button>
+          <div
+            v-if="isMenuOpen"
+            class="absolute right-0 top-full z-50 mt-2 w-56 overflow-hidden rounded-sm border border-edge bg-bay shadow-lg"
+            role="menu"
+          >
+            <div class="border-b border-edge px-3 py-2.5">
+              <p class="truncate text-sm font-medium text-ink">{{ auth.username.value }}</p>
+              <p class="mt-0.5 text-xs text-mist">
+                {{ auth.isPremium.value ? 'Paket Premium' : 'Paket Free' }}
+              </p>
+            </div>
+            <RouterLink
+              to="/settings"
+              class="flex items-center gap-2 px-3 py-2.5 text-sm text-ink transition-colors hover:bg-well"
+              role="menuitem"
+              @click="isMenuOpen = false"
+            >
+              <SettingsIcon class="h-4 w-4 text-mist" />
+              Pengaturan Akun
+            </RouterLink>
+            <button
+              type="button"
+              class="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm text-mist transition-colors hover:bg-well hover:text-ink"
+              role="menuitem"
+              @click="handleLogout"
+            >
+              <LogOut class="h-4 w-4" />
+              Keluar
+            </button>
+          </div>
+        </div>
       </nav>
 
       <!-- Mode Publik (Belum Login) -->
@@ -132,66 +203,16 @@ const handleLogout = () => {
     </div>
   </header>
 
-  <!-- Modal Segera Hadir Upgrade ke Pro -->
-  <div 
-    v-if="showUpgradeModal && !auth.isAdmin.value" 
-    class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="upgrade-title"
+  <div
+    v-if="isAppMode && showExpiryBanner"
+    class="flex items-center justify-between gap-3 border-b border-ochre/40 bg-ochre/10 px-4 py-2 text-xs text-ochre sm:px-6"
+    role="status"
   >
-    <div class="bg-bay border border-edge rounded-sm w-full max-w-lg p-6 text-ink">
-      <div class="flex items-center justify-between pb-4 border-b border-edge mb-5">
-        <h2 id="upgrade-title" class="text-xl font-medium text-ink">Upgrade ke Pro</h2>
-        <button 
-          type="button"
-          @click="showUpgradeModal = false" 
-          class="h-[44px] w-[44px] flex items-center justify-center text-mist hover:text-ink cursor-pointer rounded-sm"
-          aria-label="Tutup modal"
-        >
-          <X :size="20" />
-        </button>
-      </div>
-
-      <div class="space-y-4 mb-6">
-        <p class="text-base text-mist leading-relaxed">
-          Fitur paket Pro sedang dalam tahap penyelesaian. Berikut perbandingan kapasitas akun:
-        </p>
-
-        <!-- Tabel Perbandingan Sederhana -->
-        <div class="border border-edge rounded-sm overflow-hidden text-sm">
-          <div class="grid grid-cols-3 bg-well border-b border-edge p-3 font-medium text-mist">
-            <div>Kapasitas</div>
-            <div class="text-center">Free</div>
-            <div class="text-center text-ink font-semibold">Pro</div>
-          </div>
-          <div class="grid grid-cols-3 p-3 border-b border-edge items-center">
-            <span class="text-mist">Resolusi ekspor</span>
-            <span class="text-center text-ink">720p & 1080p</span>
-            <span class="text-center text-ink font-mono">Hingga 4K</span>
-          </div>
-          <div class="grid grid-cols-3 p-3 border-b border-edge items-center">
-            <span class="text-mist">B-Roll per menit</span>
-            <span class="text-center text-ink font-mono tabular-nums">5 klip</span>
-            <span class="text-center text-ink font-mono tabular-nums">Tanpa batas</span>
-          </div>
-          <div class="grid grid-cols-3 p-3 items-center">
-            <span class="text-mist">Antrean rendering</span>
-            <span class="text-center text-mist">Standar</span>
-            <span class="text-center text-ink">Prioritas tinggi</span>
-          </div>
-        </div>
-      </div>
-
-      <div class="flex justify-end pt-2">
-        <button 
-          type="button"
-          @click="showUpgradeModal = false" 
-          class="h-[44px] px-5 bg-well hover:bg-edge text-ink text-base rounded-sm border border-edge cursor-pointer"
-        >
-          Tutup
-        </button>
-      </div>
-    </div>
+    <span>
+      Premium Anda berakhir dalam {{ expiryDays }} hari. Perpanjang agar tetap 1080p tanpa watermark.
+    </span>
+    <RouterLink to="/pricing" class="shrink-0 font-medium underline hover:brightness-125">
+      Perpanjang
+    </RouterLink>
   </div>
 </template>

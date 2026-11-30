@@ -3,6 +3,7 @@ import { prisma } from '../utils/prisma.js';
 import { decrypt } from '../utils/crypto.js';
 import { ExternalSearchProvider, BRollSearchResult } from './pexelsClient.js';
 import { AppError } from '../utils/errors.js';
+import { debugLog } from '../utils/debugLog.js';
 
 export class PixabayClient implements ExternalSearchProvider {
   async getActiveApiKey(): Promise<string | null> {
@@ -44,6 +45,12 @@ export class PixabayClient implements ExternalSearchProvider {
     }
 
     try {
+      debugLog('pixabay', 'sending request', {
+        q: trimmedQuery,
+        page: validatedPage,
+        per_page: validatedPerPage,
+      });
+
       const response = await axios.get('https://pixabay.com/api/videos/', {
         params: {
           key: apiKey,
@@ -56,6 +63,7 @@ export class PixabayClient implements ExternalSearchProvider {
       });
 
       const hits = response.data?.hits || [];
+      debugLog('pixabay', 'response received', { q: trimmedQuery, hits: hits.length });
       return hits.map((hit: any) => {
         const videos = hit.videos || {};
         const chosenVideo = videos.medium?.url ? videos.medium : (videos.small?.url ? videos.small : null);

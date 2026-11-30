@@ -17,6 +17,11 @@
   --color-moss: #6B8F5A;
   --color-signal: #FF5A3C;
 
+  --color-deep: #141619;
+  --color-panel: #1C1F23;
+  --color-raise: #262A2F;
+  --color-brand: #3F8A8C;
+
   --font-sans: 'Public Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --font-mono: 'Barlow Semi Condensed', ui-monospace, SFMono-Regular, monospace;
   --font-barlow: 'Barlow Semi Condensed', sans-serif;
@@ -34,6 +39,10 @@
   --radius-sm: 4px;
   --radius-md: 4px;
   --radius-lg: 4px;
+
+  --radius-panel: 12px;
+  --radius-card: 9px;
+  --radius-chip: 7px;
 }
 
 :root {
@@ -53,6 +62,46 @@ body {
 /* Numerik tabular untuk timecode & angka */
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.ws-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-edge) transparent;
+}
+
+.ws-scroll::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+
+.ws-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ws-scroll::-webkit-scrollbar-thumb {
+  background: var(--color-edge);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.ws-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--color-mist);
+  background-clip: padding-box;
+}
+
+.ws-timeline-grid {
+  background-image: linear-gradient(
+    to right,
+    rgba(231, 233, 235, 0.045) 1px,
+    transparent 1px
+  );
+}
+
+.ws-video-glow {
+  box-shadow:
+    0 18px 44px -24px rgba(0, 0, 0, 0.9),
+    0 0 0 1px var(--color-edge);
 }
 
 /* Aksesibilitas fokus keyboard */

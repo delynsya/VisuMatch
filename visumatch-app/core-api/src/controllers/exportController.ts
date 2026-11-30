@@ -1,31 +1,280 @@
+import fs from 'fs';
+import fsp from 'fs/promises';
+import path from 'path';
 import { FastifyRequest, FastifyReply } from 'fastify';
 import { prisma } from '../utils/prisma.js';
-import { exportTimelineSchema } from '../schemas/index.js';
+import { config } from '../config/env.js';
+import { exportTimelineSchema, exportVideoSchema } from '../schemas/index.js';
 import { AppError } from '../utils/errors.js';
+import { checkFfmpeg } from '../utils/ffmpeg.js';
+import {
+  enqueueExportJob,
+  ratioFromProjectResolution,
+  dimensionsFor,
+  sanitizeExportFileName,
+  type ExportResolution,
+} from '../services/exportService.js';
+import { getEffectivePlanForUser, getQuotaForUser } from '../services/subscriptionService.js';
+
+const FFMPEG_MISSING_MESSAGE =
+  'FFmpeg tidak ditemukan di server. Pasang FFmpeg dan pastikan ada di PATH, atau set FFMPEG_PATH. Lihat README untuk cara pasang di Windows.';
+
+function parseProjectId(raw: string): number {
+  const projectId = parseInt(raw, 10);
+  if (Number.isNaN(projectId)) {
+    throw new AppError(400, 'INVALID_PARAMETER', 'Project ID must be a valid number');
+  }
+  return projectId;
+}
+
+function parseJobId(raw: string): number {
+  const jobId = parseInt(raw, 10);
+  if (Number.isNaN(jobId)) {
+    throw new AppError(400, 'INVALID_PARAMETER', 'Job ID must be a valid number');
+  }
+  return jobId;
+}
+
+async function getPlanForUser(userId: number): Promise<'free' | 'premium'> {
+  return getEffectivePlanForUser(userId);
+}
+
+export async function getExportOptionsHandler(request: FastifyRequest, reply: FastifyReply) {
+  const { id } = request.params as { id: string };
+  const projectId = parseProjectId(id);
+
+  const project = await prisma.projects.findUnique({
+    where: { project_id: projectId },
+    select: { project_id: true, project_name: true, resolution: true },
+  });
+  if (!project) {
+    throw new AppError(404, 'PROJECT_NOT_FOUND', 'Project not found');
+  }
+
+  const plan = await getPlanForUser(request.user!.userId);
+  const quota = await getQuotaForUser(request.user!.userId);
+  const ratio = ratioFromProjectResolution(project.resolution);
+  const dims720 = dimensionsFor(ratio, '720p');
+  const dims1080 = dimensionsFor(ratio, '1080p');
+  const defaultResolution = plan === 'free' ? '720p' : '1080p';
+
+  return reply.send({
+    plan,
+    ratio,
+    format: 'mp4',
+    watermark: plan === 'free',
+    upgrade_available: plan === 'free',
+    quota,
+    project_name: project.project_name,
+    default_resolution: defaultResolution,
+    default_file_name: sanitizeExportFileName(
+      `${project.project_name}-${defaultResolution}`,
+      project.project_name,
+    ),
+    resolutions: [
+      {
+        value: '720p',
+        width: dims720.width,
+        height: dims720.height,
+        allowed: true,
+      },
+      {
+        value: '1080p',
+        width: dims1080.width,
+        height: dims1080.height,
+        allowed: plan === 'premium',
+      },
+    ],
+  });
+}
 
 export async function exportVideoHandler(request: FastifyRequest, reply: FastifyReply) {
-  // In deadline mode, return 501 NOT_IMPLEMENTED as specified in prompt
-  return reply.status(501).send({
-    error: {
-      code: 'NOT_IMPLEMENTED',
-      message: 'Video rendering via FFmpeg is disabled in deadline mode. Use timeline export (XML/EDL) instead.',
+  const { id } = request.params as { id: string };
+  const projectId = parseProjectId(id);
+
+  const parseResult = exportVideoSchema.safeParse(request.body);
+  if (!parseResult.success) {
+    throw parseResult.error;
+  }
+
+  const { resolution, file_name } = parseResult.data;
+
+  const project = await prisma.projects.findUnique({
+    where: { project_id: projectId },
+    select: { project_id: true, project_name: true, resolution: true },
+  });
+  if (!project) {
+    throw new AppError(404, 'PROJECT_NOT_FOUND', 'Project not found');
+  }
+
+  const plan = await getPlanForUser(request.user!.userId);
+  if (plan === 'free' && resolution !== '720p') {
+    throw new AppError(
+      403,
+      'PLAN_RESOLUTION_NOT_ALLOWED',
+      'Akun free hanya dapat mengekspor 720p dengan watermark. Upgrade ke Premium untuk 1080p tanpa watermark.',
+    );
+  }
+
+  const quota = await getQuotaForUser(request.user!.userId);
+  if (quota.exports_today.used >= quota.exports_today.limit) {
+    const planLabel = plan === 'premium' ? 'Premium' : 'Free';
+    throw new AppError(
+      403,
+      'PLAN_EXPORT_LIMIT',
+      `Batas ekspor harian paket ${planLabel} (${quota.exports_today.limit} ekspor) sudah tercapai. Coba lagi besok atau upgrade ke Premium.`,
+    );
+  }
+
+  const ffmpeg = await checkFfmpeg();
+  if (!ffmpeg.available) {
+    request.log.error(
+      { binary: ffmpeg.binary, error: ffmpeg.error },
+      'FFmpeg is not available on this server',
+    );
+    throw new AppError(503, 'FFMPEG_NOT_FOUND', FFMPEG_MISSING_MESSAGE);
+  }
+
+  const ratio = ratioFromProjectResolution(project.resolution);
+  const watermark = plan === 'free';
+  const fallbackName = `${project.project_name}-${resolution}`;
+  const safeFileName = sanitizeExportFileName(file_name || fallbackName, fallbackName);
+  const bitrate = resolution === '1080p' ? '8M' : '5M';
+
+  const job = await prisma.exportJob.create({
+    data: {
+      project_id: projectId,
+      type: 'video',
+      resolution,
+      ratio,
+      bitrate,
+      status: 'queued',
+      progress: 0,
+      file_name: safeFileName,
+      watermark,
+    },
+  });
+
+  enqueueExportJob(job.job_id, request.log);
+  request.log.info(
+    {
+      jobId: job.job_id,
+      projectId,
+      plan,
+      resolution,
+      ratio,
+      watermark,
+    },
+    'Export job queued',
+  );
+
+  return reply.status(202).send({
+    jobId: job.job_id,
+    job: {
+      ...job,
+      download_available: false,
     },
   });
 }
 
 export async function getExportJobHandler(request: FastifyRequest, reply: FastifyReply) {
   const { jobId } = request.params as { jobId: string };
-  const id = parseInt(jobId, 10);
+  const id = parseJobId(jobId);
 
   const job = await prisma.exportJob.findUnique({
     where: { job_id: id },
+    include: {
+      project: { select: { user_id: true } },
+    },
   });
 
   if (!job) {
     throw new AppError(404, 'JOB_NOT_FOUND', 'Export job not found');
   }
+  if (job.project.user_id !== request.user!.userId) {
+    throw new AppError(403, 'FORBIDDEN', 'You do not have access to this export job');
+  }
 
-  return reply.send({ job });
+  const { project, ...jobData } = job;
+  void project;
+
+  return reply.send({
+    job: {
+      ...jobData,
+      download_available: Boolean(jobData.file_path),
+    },
+  });
+}
+
+export async function getExportJobsHandler(request: FastifyRequest, reply: FastifyReply) {
+  const { id } = request.params as { id: string };
+  const projectId = parseProjectId(id);
+
+  const jobs = await prisma.exportJob.findMany({
+    where: { project_id: projectId },
+    orderBy: { created_at: 'desc' },
+    take: 50,
+  });
+
+  return reply.send({
+    jobs: jobs.map((job) => ({
+      ...job,
+      download_available: Boolean(job.file_path),
+    })),
+  });
+}
+
+export async function downloadExportHandler(request: FastifyRequest, reply: FastifyReply) {
+  const { jobId } = request.params as { jobId: string };
+  const id = parseJobId(jobId);
+
+  const job = await prisma.exportJob.findUnique({
+    where: { job_id: id },
+    include: {
+      project: { select: { user_id: true } },
+    },
+  });
+
+  if (!job) {
+    throw new AppError(404, 'JOB_NOT_FOUND', 'Export job not found');
+  }
+  if (job.project.user_id !== request.user!.userId) {
+    throw new AppError(403, 'FORBIDDEN', 'You do not have access to this export job');
+  }
+  if (!job.file_path) {
+    throw new AppError(
+      410,
+      'EXPORT_FILE_EXPIRED',
+      'File ekspor sudah dibersihkan dari server. Jalankan ekspor ulang untuk mengunduh file baru.',
+    );
+  }
+
+  const root = path.resolve(config.storageRoot);
+  const absolutePath = path.resolve(root, job.file_path);
+  if (absolutePath !== root && !absolutePath.startsWith(`${root}${path.sep}`)) {
+    throw new AppError(403, 'FORBIDDEN', 'Invalid export file path');
+  }
+
+  let stat;
+  try {
+    stat = await fsp.stat(absolutePath);
+  } catch {
+    throw new AppError(
+      410,
+      'EXPORT_FILE_EXPIRED',
+      'File ekspor sudah tidak tersedia di server. Jalankan ekspor ulang untuk mengunduh file baru.',
+    );
+  }
+
+  const downloadName = String(job.file_name || `visumatch-export-${job.job_id}.mp4`)
+    .replace(/["\r\n]/g, '_');
+
+  reply.header('Content-Type', 'video/mp4');
+  reply.header('Content-Length', stat.size);
+  reply.header('Content-Disposition', `attachment; filename="${downloadName}"`);
+  reply.header('Cache-Control', 'no-store');
+
+  return reply.send(fs.createReadStream(absolutePath));
 }
 
 export async function exportTimelineHandler(request: FastifyRequest, reply: FastifyReply) {
@@ -61,7 +310,7 @@ export async function exportTimelineHandler(request: FastifyRequest, reply: Fast
       const eventNum = String(index + 1).padStart(3, '0');
       const reel = clip.b_roll ? 'BROLL' : 'ASSET';
       const track = clip.track_layer === 'V2' ? 'V' : clip.track_layer;
-      
+
       const formatTime = (secs: number) => {
         const h = Math.floor(secs / 3600);
         const m = Math.floor((secs % 3600) / 60);
