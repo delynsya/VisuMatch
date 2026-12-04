@@ -7,6 +7,13 @@ import { aiClient, AudioContextSegment } from '../integrations/aiClient.js';
 import { dynamicExternalSearchProvider } from '../integrations/externalSearchProvider.js';
 import { BRollSearchResult } from '../integrations/pexelsClient.js';
 import { pipelineService } from './pipelineService.js';
+import {
+  hasUsableTags,
+  rankBrollResults,
+  scoreBrollRelevance,
+  MIN_RELEVANCE_SCORE,
+  MIN_ACCEPTABLE_SCORE,
+} from './brollRelevance.js';
 import { AppError } from '../utils/errors.js';
 import { config } from '../config/env.js';
 import { debugLog } from '../utils/debugLog.js';
@@ -864,23 +871,42 @@ export class AudioContextMatcherService {
       let chosen: BRollSearchResult | null = null;
       let usedQuery = '';
       let usedTier = -1;
+      let bestOverall:
+        | { result: BRollSearchResult; score: number; query: string; tier: number }
+        | null = null;
 
       for (let tier = 0; tier < candidates.length; tier += 1) {
         const query = candidates[tier];
         try {
           pixabayCalls += 1;
-          const results = await dynamicExternalSearchProvider.search(query, 1, 3, orientation);
+          const results = await dynamicExternalSearchProvider.search(query, 1, 6, orientation);
           debugLog('pixabay-result', 'stock provider hit count', {
             query,
             tier,
             hits: results?.length || 0,
           });
 
-          if (results && results.length > 0) {
+          if (!results || results.length === 0) continue;
+
+          // Pexels does not expose tags, so keep provider relevance order.
+          if (!hasUsableTags(results)) {
             chosen = results[0];
             usedQuery = query;
             usedTier = tier;
             break;
+          }
+
+          const best = rankBrollResults(query, results)[0];
+          if (best) {
+            if (!bestOverall || best.score > bestOverall.score) {
+              bestOverall = { result: best.result, score: best.score, query, tier };
+            }
+            if (best.score >= MIN_RELEVANCE_SCORE) {
+              chosen = best.result;
+              usedQuery = query;
+              usedTier = tier;
+              break;
+            }
           }
         } catch (err: any) {
           if (err?.message === 'EXTERNAL_PROVIDER_NOT_CONFIGURED') {
@@ -905,8 +931,21 @@ export class AudioContextMatcherService {
         }
       }
 
+      if (!chosen && bestOverall && bestOverall.score >= MIN_ACCEPTABLE_SCORE) {
+        chosen = bestOverall.result;
+        usedQuery = bestOverall.query;
+        usedTier = bestOverall.tier;
+        warnings.push(
+          `Relevansi rendah untuk "${segment.search_query}". Memakai klip dengan skor ${bestOverall.score.toFixed(
+            2
+          )} dari query yang lebih umum "${bestOverall.query}".`
+        );
+      }
+
       if (!chosen) {
-        warnings.push(`Tidak ada hasil video untuk "${segment.search_query}" (semua fallback tema dicoba).`);
+        warnings.push(
+          `Tidak ada hasil video yang relevan untuk "${segment.search_query}" (semua fallback tema dicoba).`
+        );
         continue;
       }
 
@@ -916,6 +955,9 @@ export class AudioContextMatcherService {
         original_query: segment.search_query,
         final_query: usedQuery,
         tier: usedTier,
+        relevance_score: scoreBrollRelevance(usedQuery, chosen.tags || []),
+        pixabay_id: chosen.id,
+        video_tags: chosen.tags || [],
         keywords: segment.keywords || [],
         mood: segment.mood,
         reason: segment.reason,
@@ -932,6 +974,11 @@ export class AudioContextMatcherService {
             mood: segment.mood.slice(0, 100),
             thumbnail_url: chosen.thumbnail_url ? chosen.thumbnail_url.slice(0, 500) : null,
             duration: chosen.duration || null,
+            external_id: chosen.id ? String(chosen.id).slice(0, 100) : null,
+            tags:
+              Array.isArray(chosen.tags) && chosen.tags.length > 0
+                ? chosen.tags.join(', ').slice(0, 2000)
+                : null,
           },
         });
 

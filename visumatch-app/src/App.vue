@@ -1,11 +1,19 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import Navbar from './components/Navbar.vue'
 import Footer from './components/Footer.vue'
+import SettingsModal from './components/SettingsModal.vue'
+import TrialOfferModal from './components/TrialOfferModal.vue'
 import { toastState, removeToast } from './toast'
+import { useTrialOffer } from './composables/useTrialOffer'
 
 const route = useRoute()
+const { maybeOffer } = useTrialOffer()
+
+onMounted(() => {
+  void maybeOffer()
+})
 
 // Sembunyikan Footer di halaman Workspace dan Admin untuk efisiensi ruang kerja
 const hideFooter = computed(() => {
@@ -54,5 +62,8 @@ const hideNavbar = computed(() => {
     </main>
 
     <Footer v-if="!hideFooter" />
+
+    <SettingsModal />
+    <TrialOfferModal />
   </div>
 </template>

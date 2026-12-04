@@ -7,6 +7,7 @@ import {
   effectivePlan,
   findPremiumPackage,
   mapMidtransStatus,
+  trialEligibility,
 } from '../src/services/subscriptionService.js';
 
 describe('Midtrans signature', () => {
@@ -102,6 +103,45 @@ describe('Expiry calculation', () => {
   it('treats expired premium as free', () => {
     expect(effectivePlan({ plan: 'premium', plan_expires_at: new Date(Date.now() - 1000) })).toBe('free');
     expect(effectivePlan({ plan: 'premium', plan_expires_at: new Date(Date.now() + 1000) })).toBe('premium');
+  });
+});
+
+describe('Trial eligibility', () => {
+  it('offers the trial only to a free account that never used it or bought', () => {
+    const result = trialEligibility({ plan: 'free' });
+    expect(result.eligible).toBe(true);
+    expect(result.offer_upgrade).toBe(false);
+  });
+
+  it('switches to an upgrade offer after the trial was used without a purchase', () => {
+    const result = trialEligibility({
+      plan: 'free',
+      trial_used: true,
+      trial_used_at: new Date('2026-01-01T00:00:00.000Z'),
+    });
+    expect(result.eligible).toBe(false);
+    expect(result.offer_upgrade).toBe(true);
+  });
+
+  it('never offers the trial to an account that has purchased premium', () => {
+    const result = trialEligibility({
+      plan: 'free',
+      ever_purchased: true,
+      trial_used: true,
+    });
+    expect(result.eligible).toBe(false);
+    expect(result.offer_upgrade).toBe(false);
+  });
+
+  it('marks an active trial as premium but not eligible again', () => {
+    const result = trialEligibility({
+      plan: 'premium',
+      plan_expires_at: new Date(Date.now() + 86400000),
+      trial_used: true,
+      trial_ends_at: new Date(Date.now() + 86400000),
+    });
+    expect(result.trial_active).toBe(true);
+    expect(result.eligible).toBe(false);
   });
 });
 

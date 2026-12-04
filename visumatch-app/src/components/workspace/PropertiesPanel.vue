@@ -3,6 +3,7 @@ import {
   AlignCenter,
   AlignLeft,
   AlignRight,
+  Blend,
   Film,
   LoaderCircle,
   Scissors,
@@ -16,8 +17,9 @@ import {
   Waves,
 } from 'lucide-vue-next'
 import { TEXT_ALIGNMENTS, TEXT_FONTS, TEXT_PRESETS } from '../../utils/textOverlay'
+import { resolveTransitionPreset } from '../../utils/transitions'
 
-defineProps({
+const props = defineProps({
   selectedClip: { type: Object, default: null },
   selectedAudioClip: { type: Object, default: null },
   selectedTextClip: { type: Object, default: null },
@@ -29,17 +31,23 @@ defineProps({
   regenKeyword: { type: String, default: '' },
   alternativeResults: { type: Array, default: () => [] },
   isSearchingAlternatives: { type: Boolean, default: false },
+  clipSettings: { type: Object, default: null },
+  transition: { type: Object, default: null },
+  transitionMax: { type: Number, default: 2 },
 })
 
 const emit = defineEmits([
   'update:clipStart',
   'update:clipEnd',
+  'update:transitionDuration',
+  'remove-transition',
   'update:regenKeyword',
   'patch',
   'regenerate',
   'delete',
   'search-alternatives',
   'use-alternative',
+  'update:clipSettings',
   'update:brollFade',
   'update:audioSetting',
   'split-audio',
@@ -54,7 +62,12 @@ const numberValue = (event) => {
   return Number.isFinite(value) ? value : 0
 }
 
-const fadeValue = (event) => Math.max(0, Number(event.target.value) || 0)
+const fadeValue = (event) => Math.min(5, Math.max(0, Number(event.target.value) || 0))
+
+const fadeSliderValue = (value) =>
+  Math.min(5, Math.max(0, Number(value) || 0))
+
+const fadeSeconds = (value) => fadeSliderValue(value).toFixed(1)
 
 const clipVolume = (clip) => {
   const raw = Number(clip?.volume ?? 1)
@@ -68,6 +81,20 @@ const audioClipEnd = (clip) =>
   clip.start + Math.max(0, clip.offsetEnd - clip.offsetStart)
 
 const textDuration = (clip) => Math.max(0, (clip?.end || 0) - (clip?.start || 0))
+
+const clipSetting = (key, fallback) =>
+  Number(props.clipSettings?.[key] ?? fallback)
+
+const transitionLabel = (value) =>
+  value?.type ? resolveTransitionPreset(value.type).label : ''
+
+const transitionDuration = (value) =>
+  Math.min(
+    Math.max(Number(value) || 0.2, 0.2),
+    Math.max(0.2, Number(props.transitionMax) || 2),
+  )
+
+const transitionSeconds = (value) => transitionDuration(value).toFixed(1)
 </script>
 
 <template>
@@ -134,67 +161,6 @@ const textDuration = (clip) => Math.max(0, (clip?.end || 0) - (clip?.start || 0)
               class="w-full resize-none rounded-chip border border-edge bg-panel px-2 py-1.5 text-xs text-ink outline-none placeholder:text-mist/60 focus:border-brand"
               @input="emit('update:textSetting', { text: $event.target.value })"
             ></textarea>
-          </div>
-
-          <div class="rounded-card border border-edge bg-raise/50 p-3">
-            <div class="mb-2 flex items-center justify-between">
-              <span class="text-[11px] font-semibold uppercase tracking-wide text-mist">
-                Waktu
-              </span>
-              <span class="font-mono text-[10px] text-mist">
-                {{ textDuration(selectedTextClip).toFixed(1) }}s
-              </span>
-            </div>
-            <div class="grid grid-cols-2 gap-2">
-              <label class="block">
-                <span class="mb-1 block text-[10px] text-mist">Mulai (s)</span>
-                <input
-                  :value="selectedTextClip.start"
-                  type="number"
-                  min="0"
-                  step="0.1"
-                  class="h-8 w-full rounded-chip border border-edge bg-panel px-2 font-mono text-xs tabular-nums text-ink outline-none focus:border-brand"
-                  @input="emit('update:textSetting', { start: numberValue($event) })"
-                />
-              </label>
-              <label class="block">
-                <span class="mb-1 block text-[10px] text-mist">Durasi (s)</span>
-                <input
-                  :value="textDuration(selectedTextClip)"
-                  type="number"
-                  min="0.2"
-                  step="0.1"
-                  class="h-8 w-full rounded-chip border border-edge bg-panel px-2 font-mono text-xs tabular-nums text-ink outline-none focus:border-brand"
-                  @input="emit('update:textSetting', { duration: numberValue($event) })"
-                />
-              </label>
-            </div>
-            <div class="mt-2 grid grid-cols-2 gap-2">
-              <label class="block">
-                <span class="mb-1 block text-[10px] text-mist">Posisi X (%)</span>
-                <input
-                  :value="selectedTextClip.x"
-                  type="number"
-                  min="0"
-                  max="100"
-                  step="1"
-                  class="h-8 w-full rounded-chip border border-edge bg-panel px-2 font-mono text-xs tabular-nums text-ink outline-none focus:border-brand"
-                  @input="emit('update:textSetting', { x: numberValue($event) })"
-                />
-              </label>
-              <label class="block">
-                <span class="mb-1 block text-[10px] text-mist">Posisi Y (%)</span>
-                <input
-                  :value="selectedTextClip.y"
-                  type="number"
-                  min="0"
-                  max="100"
-                  step="1"
-                  class="h-8 w-full rounded-chip border border-edge bg-panel px-2 font-mono text-xs tabular-nums text-ink outline-none focus:border-brand"
-                  @input="emit('update:textSetting', { y: numberValue($event) })"
-                />
-              </label>
-            </div>
           </div>
 
           <div class="rounded-card border border-edge bg-raise/50 p-3">
@@ -343,26 +309,34 @@ const textDuration = (clip) => Math.max(0, (clip?.end || 0) - (clip?.start || 0)
               <Waves class="h-3.5 w-3.5 text-mist" />
               <span class="text-[11px] font-semibold uppercase tracking-wide text-mist">Animasi fade</span>
             </div>
-            <div class="grid grid-cols-2 gap-2">
+            <div class="space-y-2">
               <label class="block">
-                <span class="mb-1 block text-[10px] text-mist">Fade in (s)</span>
+                <div class="mb-1 flex items-center justify-between text-[10px] text-mist">
+                  <span>Fade in</span>
+                  <span class="font-mono text-ink">{{ fadeSeconds(selectedTextClip.fadeIn) }}s</span>
+                </div>
                 <input
-                  :value="selectedTextClip.fadeIn"
-                  type="number"
+                  :value="fadeSliderValue(selectedTextClip.fadeIn)"
+                  type="range"
                   min="0"
+                  max="5"
                   step="0.1"
-                  class="h-8 w-full rounded-chip border border-edge bg-panel px-2 font-mono text-xs tabular-nums text-ink outline-none focus:border-brand"
+                  class="h-1.5 w-full cursor-pointer accent-brand"
                   @input="emit('update:textSetting', { fadeIn: fadeValue($event) })"
                 />
               </label>
               <label class="block">
-                <span class="mb-1 block text-[10px] text-mist">Fade out (s)</span>
+                <div class="mb-1 flex items-center justify-between text-[10px] text-mist">
+                  <span>Fade out</span>
+                  <span class="font-mono text-ink">{{ fadeSeconds(selectedTextClip.fadeOut) }}s</span>
+                </div>
                 <input
-                  :value="selectedTextClip.fadeOut"
-                  type="number"
+                  :value="fadeSliderValue(selectedTextClip.fadeOut)"
+                  type="range"
                   min="0"
+                  max="5"
                   step="0.1"
-                  class="h-8 w-full rounded-chip border border-edge bg-panel px-2 font-mono text-xs tabular-nums text-ink outline-none focus:border-brand"
+                  class="h-1.5 w-full cursor-pointer accent-brand"
                   @input="emit('update:textSetting', { fadeOut: fadeValue($event) })"
                 />
               </label>
@@ -447,32 +421,40 @@ const textDuration = (clip) => Math.max(0, (clip?.end || 0) - (clip?.start || 0)
               <Waves class="h-3.5 w-3.5 text-mist" />
               <span class="text-[11px] font-semibold uppercase tracking-wide text-mist">Fade</span>
             </div>
-            <div class="grid grid-cols-2 gap-2">
+            <div class="space-y-2">
               <label class="block">
-                <span class="mb-1 block text-[10px] text-mist">Fade in (s)</span>
+                <div class="mb-1 flex items-center justify-between text-[10px] text-mist">
+                  <span>Fade in</span>
+                  <span class="font-mono text-ink">{{ fadeSeconds(selectedAudioClip.fadeIn) }}s</span>
+                </div>
                 <input
-                  :value="selectedAudioClip.fadeIn"
-                  type="number"
+                  :value="fadeSliderValue(selectedAudioClip.fadeIn)"
+                  type="range"
                   min="0"
+                  max="5"
                   step="0.1"
-                  class="h-8 w-full rounded-chip border border-edge bg-panel px-2 font-mono text-xs tabular-nums text-ink outline-none focus:border-brand"
+                  class="h-1.5 w-full cursor-pointer accent-brand"
                   @input="emit('update:audioSetting', { fadeIn: fadeValue($event) })"
                 />
               </label>
               <label class="block">
-                <span class="mb-1 block text-[10px] text-mist">Fade out (s)</span>
+                <div class="mb-1 flex items-center justify-between text-[10px] text-mist">
+                  <span>Fade out</span>
+                  <span class="font-mono text-ink">{{ fadeSeconds(selectedAudioClip.fadeOut) }}s</span>
+                </div>
                 <input
-                  :value="selectedAudioClip.fadeOut"
-                  type="number"
+                  :value="fadeSliderValue(selectedAudioClip.fadeOut)"
+                  type="range"
                   min="0"
+                  max="5"
                   step="0.1"
-                  class="h-8 w-full rounded-chip border border-edge bg-panel px-2 font-mono text-xs tabular-nums text-ink outline-none focus:border-brand"
+                  class="h-1.5 w-full cursor-pointer accent-brand"
                   @input="emit('update:audioSetting', { fadeOut: fadeValue($event) })"
                 />
               </label>
             </div>
             <p class="mt-2 text-[10px] leading-relaxed text-mist/80">
-              Tarik handle di sudut klip audio atau isi durasi di sini.
+              Geser slider atau tarik handle di sudut klip audio.
             </p>
           </div>
 
@@ -526,50 +508,20 @@ const textDuration = (clip) => Math.max(0, (clip?.end || 0) - (clip?.start || 0)
                 {{ selectedClip.b_roll.mood }}
               </span>
             </div>
-          </div>
-
-          <div class="rounded-card border border-edge bg-raise/50 p-3">
-            <div class="mb-2 flex items-center justify-between">
-              <span class="text-[11px] font-semibold uppercase tracking-wide text-mist">
-                Durasi &amp; posisi
-              </span>
-              <span class="font-mono text-[10px] text-mist">
-                {{ Math.max(0, clipEnd - clipStart).toFixed(1) }}s
-              </span>
+            <div class="mt-2 space-y-1 rounded-chip bg-deep/40 px-2 py-1.5 text-[10px] leading-relaxed">
+              <p class="text-mist">
+                Keyword dicari:
+                <span class="break-words font-medium text-ink">
+                  {{ selectedClip.b_roll?.search_query || '—' }}
+                </span>
+              </p>
+              <p class="text-mist">
+                Tags video:
+                <span class="break-words font-medium text-ink">
+                  {{ selectedClip.b_roll?.tags || '—' }}
+                </span>
+              </p>
             </div>
-            <div class="grid grid-cols-2 gap-2">
-              <label class="block">
-                <span class="mb-1 block text-[10px] text-mist">Mulai (s)</span>
-                <input
-                  :value="clipStart"
-                  type="number"
-                  min="0"
-                  step="0.1"
-                  class="h-8 w-full rounded-chip border border-edge bg-panel px-2 font-mono text-xs tabular-nums text-ink outline-none focus:border-brand"
-                  @input="emit('update:clipStart', numberValue($event))"
-                />
-              </label>
-              <label class="block">
-                <span class="mb-1 block text-[10px] text-mist">Selesai (s)</span>
-                <input
-                  :value="clipEnd"
-                  type="number"
-                  min="0.1"
-                  step="0.1"
-                  class="h-8 w-full rounded-chip border border-edge bg-panel px-2 font-mono text-xs tabular-nums text-ink outline-none focus:border-brand"
-                  @input="emit('update:clipEnd', numberValue($event))"
-                />
-              </label>
-            </div>
-            <button
-              type="button"
-              class="mt-2 flex h-8 w-full items-center justify-center gap-1.5 rounded-chip bg-brand text-xs font-semibold text-deep transition-colors hover:brightness-110 disabled:opacity-50"
-              :disabled="isPatchingClip"
-              @click="emit('patch')"
-            >
-              <LoaderCircle v-if="isPatchingClip" class="h-3.5 w-3.5 animate-spin" />
-              {{ isPatchingClip ? 'Menyimpan...' : 'Simpan posisi' }}
-            </button>
           </div>
 
           <div class="rounded-card border border-edge bg-raise/50 p-3">
@@ -577,32 +529,127 @@ const textDuration = (clip) => Math.max(0, (clip?.end || 0) - (clip?.start || 0)
               <Waves class="h-3.5 w-3.5 text-mist" />
               <span class="text-[11px] font-semibold uppercase tracking-wide text-mist">Fade visual</span>
             </div>
-            <div class="grid grid-cols-2 gap-2">
+            <div class="space-y-2">
               <label class="block">
-                <span class="mb-1 block text-[10px] text-mist">Fade in (s)</span>
+                <div class="mb-1 flex items-center justify-between text-[10px] text-mist">
+                  <span>Fade in</span>
+                  <span class="font-mono text-ink">{{ fadeSeconds(brollFade.fadeIn) }}s</span>
+                </div>
                 <input
-                  :value="brollFade.fadeIn"
-                  type="number"
+                  :value="fadeSliderValue(brollFade.fadeIn)"
+                  type="range"
                   min="0"
+                  max="5"
                   step="0.1"
-                  class="h-8 w-full rounded-chip border border-edge bg-panel px-2 font-mono text-xs tabular-nums text-ink outline-none focus:border-brand"
+                  class="h-1.5 w-full cursor-pointer accent-brand"
                   @input="emit('update:brollFade', { key: 'fadeIn', value: fadeValue($event) })"
                 />
               </label>
               <label class="block">
-                <span class="mb-1 block text-[10px] text-mist">Fade out (s)</span>
+                <div class="mb-1 flex items-center justify-between text-[10px] text-mist">
+                  <span>Fade out</span>
+                  <span class="font-mono text-ink">{{ fadeSeconds(brollFade.fadeOut) }}s</span>
+                </div>
                 <input
-                  :value="brollFade.fadeOut"
-                  type="number"
+                  :value="fadeSliderValue(brollFade.fadeOut)"
+                  type="range"
                   min="0"
+                  max="5"
                   step="0.1"
-                  class="h-8 w-full rounded-chip border border-edge bg-panel px-2 font-mono text-xs tabular-nums text-ink outline-none focus:border-brand"
+                  class="h-1.5 w-full cursor-pointer accent-brand"
                   @input="emit('update:brollFade', { key: 'fadeOut', value: fadeValue($event) })"
                 />
               </label>
             </div>
             <p class="mt-2 text-[10px] leading-relaxed text-mist/80">
               Opacity klip B-Roll memudar di awal dan akhir saat diputar.
+            </p>
+          </div>
+
+          <div
+            v-if="transition"
+            class="rounded-card border border-edge bg-raise/50 p-3"
+          >
+            <div class="mb-2 flex items-center justify-between">
+              <div class="flex items-center gap-1.5">
+                <Blend class="h-3.5 w-3.5 text-brand" />
+                <span class="text-[11px] font-semibold uppercase tracking-wide text-mist">
+                  Transisi
+                </span>
+              </div>
+              <span class="rounded-chip bg-brand/15 px-1.5 py-0.5 text-[9px] text-brand">
+                {{ transitionLabel(transition) }}
+              </span>
+            </div>
+            <div class="mb-1 flex items-center justify-between text-[10px] text-mist">
+              <span>Durasi</span>
+              <span class="font-mono text-ink">
+                {{ transitionSeconds(transition.duration) }}s
+              </span>
+            </div>
+            <input
+              :value="transitionDuration(transition.duration)"
+              type="range"
+              min="0.2"
+              :max="Math.max(0.2, transitionMax)"
+              step="0.1"
+              class="h-1.5 w-full cursor-pointer accent-brand"
+              @input="emit('update:transitionDuration', numberValue($event))"
+            />
+            <div class="mt-1 flex justify-between font-mono text-[9px] text-mist">
+              <span>0.2s</span>
+              <span>{{ Math.max(0.2, transitionMax).toFixed(1) }}s</span>
+            </div>
+            <button
+              type="button"
+              class="mt-2 flex h-8 w-full items-center justify-center gap-1.5 rounded-chip border border-signal/40 bg-signal/10 text-[11px] font-medium text-signal transition-colors hover:bg-signal/20"
+              @click="emit('remove-transition')"
+            >
+              <Trash2 class="h-3.5 w-3.5" />
+              Hapus transisi
+            </button>
+          </div>
+
+          <div class="rounded-card border border-edge bg-raise/50 p-3">
+            <div class="mb-2 flex items-center justify-between">
+              <span class="text-[11px] font-semibold uppercase tracking-wide text-mist">
+                Layer &amp; opacity
+              </span>
+              <span class="font-mono text-[10px] text-ink">
+                {{ Math.round(clipSetting('opacity', 1) * 100) }}%
+              </span>
+            </div>
+            <label class="mb-2 block">
+              <span class="mb-1 block text-[10px] text-mist">Opacity</span>
+              <input
+                :value="clipSetting('opacity', 1)"
+                type="range"
+                min="0"
+                max="1"
+                step="0.01"
+                class="h-1.5 w-full cursor-pointer accent-brand"
+                @input="emit('update:clipSettings', { id: selectedClip.edl_id, patch: { opacity: numberValue($event) } })"
+              />
+            </label>
+            <label class="mt-2 block">
+              <div class="mb-1 flex items-center justify-between text-[10px] text-mist">
+                <span>Skala / PiP</span>
+                <span class="font-mono text-ink">
+                  {{ Math.round(clipSetting('scale', 1) * 100) }}%
+                </span>
+              </div>
+              <input
+                :value="clipSetting('scale', 1)"
+                type="range"
+                min="0.1"
+                max="2"
+                step="0.01"
+                class="h-1.5 w-full cursor-pointer accent-brand"
+                @input="emit('update:clipSettings', { id: selectedClip.edl_id, patch: { scale: numberValue($event) } })"
+              />
+            </label>
+            <p class="mt-2 text-[10px] leading-relaxed text-mist/80">
+              Geser klip di preview untuk memindahkan, tarik handle sudut untuk skala.
             </p>
           </div>
 
@@ -636,7 +683,7 @@ const textDuration = (clip) => Math.max(0, (clip?.end || 0) - (clip?.start || 0)
 
             <div v-if="alternativeResults.length" class="mt-2 grid grid-cols-2 gap-1.5">
               <button
-                v-for="item in alternativeResults.slice(0, 4)"
+                v-for="item in alternativeResults.slice(0, 6)"
                 :key="`${item.source}-${item.id}`"
                 type="button"
                 class="group overflow-hidden rounded-chip border border-edge bg-panel text-left transition-colors hover:border-brand"
@@ -665,6 +712,9 @@ const textDuration = (clip) => Math.max(0, (clip?.end || 0) - (clip?.start || 0)
                 </div>
                 <p class="truncate px-1.5 py-1 text-[9px] text-mist">
                   {{ item.title || 'Alternatif' }}
+                </p>
+                <p v-if="item.tags?.length" class="truncate px-1.5 pb-1 text-[8px] text-mist/70">
+                  {{ item.tags.slice(0, 4).join(', ') }}
                 </p>
               </button>
             </div>
@@ -698,8 +748,8 @@ const textDuration = (clip) => Math.max(0, (clip?.end || 0) - (clip?.start || 0)
         </div>
         <p class="text-sm font-medium text-ink">Belum ada klip terpilih</p>
         <p class="mt-1 max-w-[220px] text-[11px] leading-relaxed text-mist">
-          Pilih klip B-Roll atau klip audio di timeline untuk mengatur durasi,
-          volume, fade, dan lainnya.
+          Pilih klip B-Roll atau klip audio di timeline untuk mengatur volume,
+          fade, opacity, dan lainnya.
         </p>
       </div>
     </div>

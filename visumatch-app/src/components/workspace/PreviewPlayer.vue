@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Film,
   Maximize,
@@ -13,6 +13,7 @@ import {
 import WaveformBars from './WaveformBars.vue'
 import { clamp, formatClock, formatTimecode } from '../../utils/time'
 import { hexToRgba, textOpacityAt } from '../../utils/textOverlay'
+import { transitionLayerStyle } from '../../utils/transitions'
 
 const props = defineProps({
   arollStreamUrl: { type: String, default: null },
@@ -27,6 +28,10 @@ const props = defineProps({
   isUploading: { type: Boolean, default: false },
   textClips: { type: Array, default: () => [] },
   selectedTextClip: { type: Object, default: null },
+  videoLayers: { type: Array, default: () => [] },
+  selectedClip: { type: Object, default: null },
+  clipSettings: { type: Object, default: () => ({}) },
+  brollFades: { type: Object, default: () => ({}) },
 })
 
 const emit = defineEmits([
@@ -37,6 +42,8 @@ const emit = defineEmits([
   'select-text',
   'update:textPosition',
   'update:textContent',
+  'select-clip',
+  'update:clipSettings',
 ])
 
 const playerRef = ref(null)
@@ -77,11 +84,23 @@ const boxStyle = computed(() => {
   }
 })
 
+const topLayer = computed(
+  () => props.videoLayers[props.videoLayers.length - 1] || null,
+)
+
 const clipLabel = computed(() => {
-  if (props.activeBroll) {
+  if (props.selectedClip) {
     return (
-      props.activeBroll.b_roll?.search_query ||
-      props.activeBroll.asset?.title ||
+      props.selectedClip.b_roll?.search_query ||
+      props.selectedClip.asset?.title ||
+      'Klip'
+    )
+  }
+  const layer = topLayer.value
+  if (layer) {
+    return (
+      layer.clip.b_roll?.search_query ||
+      layer.clip.asset?.title ||
       'B-Roll'
     )
   }
@@ -92,10 +111,10 @@ const showArollVideo = computed(
   () => !props.isAudioAroll && Boolean(props.arollStreamUrl),
 )
 
+const hasVideoLayers = computed(() => props.videoLayers.length > 0)
+
 const hasMedia = computed(
-  () =>
-    Boolean(props.arollStreamUrl) ||
-    Boolean(props.activeBroll),
+  () => Boolean(props.arollStreamUrl) || hasVideoLayers.value,
 )
 
 const measure = () => {
@@ -256,6 +275,190 @@ const onTextPointerDown = (event, clip) => {
   window.addEventListener('pointerup', onTextPointerUp)
 }
 
+const layerVideoEls = new Map()
+
+const setLayerVideo = (edlId, element) => {
+  if (element) layerVideoEls.set(edlId, element)
+  else layerVideoEls.delete(edlId)
+}
+
+const layerLocalTime = (layer) => {
+  const start = Number(layer.clip.start_pos) || 0
+  const end = Number(layer.clip.end_pos) || start
+  const length = Math.max(0, end - start)
+  const extra =
+    layer.transition?.role === 'outgoing'
+      ? Number(layer.transition.duration) || 0
+      : 0
+  return clamp(props.currentTime - start, 0, length + extra)
+}
+
+const syncLayerVideos = () => {
+  const activeIds = new Set(props.videoLayers.map((layer) => layer.clip.edl_id))
+  for (const id of Array.from(layerVideoEls.keys())) {
+    if (!activeIds.has(id)) {
+      try {
+        layerVideoEls.get(id)?.pause()
+      } catch {
+        // ignore
+      }
+      layerVideoEls.delete(id)
+    }
+  }
+
+  for (const layer of props.videoLayers) {
+    const element = layerVideoEls.get(layer.clip.edl_id)
+    if (!element) continue
+    const local = layerLocalTime(layer)
+    const duration =
+      Number.isFinite(element.duration) && element.duration > 0
+        ? element.duration
+        : 0
+    const target = duration > 0 ? local % duration : local
+
+    if (element.dataset.visumatchSrc !== layer.src) {
+      element.dataset.visumatchSrc = layer.src
+      element.src = layer.src
+      element.load()
+      element.addEventListener(
+        'loadedmetadata',
+        () => {
+          try {
+            element.currentTime = target
+          } catch {
+            // metadata not ready
+          }
+          if (props.isPlaying) element.play()?.catch?.(() => undefined)
+        },
+        { once: true },
+      )
+    } else if (
+      element.readyState >= 1 &&
+      Math.abs(element.currentTime - target) > (props.isPlaying ? 1 : 0.35)
+    ) {
+      try {
+        element.currentTime = target
+      } catch {
+        // metadata not ready
+      }
+    }
+
+    if (props.isPlaying) {
+      if (element.paused) element.play()?.catch?.(() => undefined)
+    } else if (!element.paused) {
+      element.pause()
+    }
+  }
+}
+
+watch(
+  () => [props.videoLayers, props.currentTime, props.isPlaying],
+  syncLayerVideos,
+  { deep: true, immediate: true },
+)
+
+const layerFadeOpacity = (layer) => {
+  const fades = props.brollFades[layer.clip.edl_id] || {}
+  const start = Number(layer.clip.start_pos) || 0
+  const end = Number(layer.clip.end_pos) || start
+  const length = Math.max(0.001, end - start)
+  const local = clamp(props.currentTime - start, 0, length)
+  let value = 1
+  if (fades.fadeIn > 0 && local < fades.fadeIn) {
+    value = Math.min(value, local / fades.fadeIn)
+  }
+  if (fades.fadeOut > 0 && length - local < fades.fadeOut) {
+    value = Math.min(value, (length - local) / fades.fadeOut)
+  }
+  return clamp(value, 0, 1)
+}
+
+const layerStyle = (layer) => {
+  const settings = layer.settings || {}
+  const scale = Number(settings.scale ?? 1)
+  const transition = layer.transition
+    ? transitionLayerStyle({
+        type: layer.transition.type,
+        progress: layer.transition.progress,
+        role: layer.transition.role,
+      })
+    : {}
+  const baseOpacity =
+    clamp(Number(settings.opacity ?? 1), 0, 1) * layerFadeOpacity(layer)
+  const transitionOpacity =
+    transition.opacity == null ? 1 : clamp(transition.opacity, 0, 1)
+  const transform = transition.transform
+    ? `translate(-50%, -50%) ${transition.transform}`
+    : 'translate(-50%, -50%)'
+  return {
+    left: `${Number(settings.x ?? 50)}%`,
+    top: `${Number(settings.y ?? 50)}%`,
+    width: `${scale * 100}%`,
+    height: `${scale * 100}%`,
+    transform,
+    opacity: baseOpacity * transitionOpacity,
+    filter: transition.filter,
+    clipPath: transition.clipPath,
+  }
+}
+
+const isLayerSelected = (layer) =>
+  props.selectedClip?.edl_id === layer.clip.edl_id
+
+let layerDrag = null
+
+const onLayerPointerMove = (event) => {
+  if (!layerDrag) return
+  const dx = event.clientX - layerDrag.originX
+  const dy = event.clientY - layerDrag.originY
+  const width = Math.max(1, layerDrag.rect.width)
+  const height = Math.max(1, layerDrag.rect.height)
+
+  if (layerDrag.mode === 'scale') {
+    const scale = clamp(layerDrag.baseScale + dx / width, 0.1, 2)
+    emit('update:clipSettings', {
+      id: layerDrag.id,
+      patch: { scale: Math.round(scale * 1000) / 1000 },
+    })
+    return
+  }
+
+  const x = clamp(layerDrag.baseX + (dx / width) * 100, 0, 100)
+  const y = clamp(layerDrag.baseY + (dy / height) * 100, 0, 100)
+  emit('update:clipSettings', {
+    id: layerDrag.id,
+    patch: { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 },
+  })
+}
+
+const stopLayerDrag = () => {
+  layerDrag = null
+  window.removeEventListener('pointermove', onLayerPointerMove)
+  window.removeEventListener('pointerup', stopLayerDrag)
+}
+
+const startLayerDrag = (event, layer, mode) => {
+  if (event.button !== undefined && event.button !== 0) return
+  event.preventDefault()
+  event.stopPropagation()
+  emit('select-clip', layer.clip)
+  if (layer.track?.locked) return
+  const rect = boxRef.value?.getBoundingClientRect()
+  if (!rect) return
+  layerDrag = {
+    id: layer.clip.edl_id,
+    mode,
+    originX: event.clientX,
+    originY: event.clientY,
+    baseX: Number(layer.settings?.x ?? 50),
+    baseY: Number(layer.settings?.y ?? 50),
+    baseScale: Number(layer.settings?.scale ?? 1),
+    rect,
+  }
+  window.addEventListener('pointermove', onLayerPointerMove)
+  window.addEventListener('pointerup', stopLayerDrag)
+}
+
 const toggleFullscreen = async () => {
   const el = playerRef.value
   if (!el) return
@@ -289,6 +492,7 @@ onBeforeUnmount(() => {
   resizeObserver?.disconnect()
   boxObserver?.disconnect()
   stopTextDrag()
+  stopLayerDrag()
   document.removeEventListener('fullscreenchange', onFullscreenChange)
 })
 
@@ -304,10 +508,10 @@ defineExpose({ audioEl, arollVideoEl, brollVideoEl })
         </span>
         <span class="truncate text-xs font-medium text-ink">{{ clipLabel }}</span>
         <span
-          v-if="activeBroll"
+          v-if="topLayer"
           class="hidden shrink-0 rounded-chip bg-brand/15 px-1.5 py-0.5 font-mono text-[10px] text-brand sm:inline"
         >
-          V2 · {{ activeBroll.start_pos.toFixed(1) }}–{{ activeBroll.end_pos.toFixed(1) }}s
+          {{ topLayer.track.id }} · {{ topLayer.clip.start_pos.toFixed(1) }}–{{ topLayer.clip.end_pos.toFixed(1) }}s
         </span>
       </div>
 
@@ -341,17 +545,6 @@ defineExpose({ audioEl, arollVideoEl, brollVideoEl })
         :style="boxStyle"
       >
         <video
-          ref="brollVideoEl"
-          v-show="activeBroll"
-          playsinline
-          muted
-          preload="auto"
-          class="absolute inset-0 h-full w-full object-contain"
-          :style="{ opacity: videoOpacity }"
-          @click="emit('toggle-play')"
-        ></video>
-
-        <video
           v-if="showArollVideo"
           ref="arollVideoEl"
           :src="arollStreamUrl"
@@ -359,12 +552,36 @@ defineExpose({ audioEl, arollVideoEl, brollVideoEl })
           muted
           preload="auto"
           class="absolute inset-0 h-full w-full object-contain"
-          :class="{ hidden: Boolean(activeBroll) }"
           @click="emit('toggle-play')"
         ></video>
 
         <div
-          v-if="!activeBroll && isAudioAroll"
+          v-for="(layer, index) in videoLayers"
+          :key="layer.clip.edl_id"
+          class="absolute cursor-move"
+          :class="isLayerSelected(layer) ? 'z-30 ring-2 ring-brand' : ''"
+          :style="[layerStyle(layer), { zIndex: 10 + index }]"
+          @pointerdown="startLayerDrag($event, layer, 'move')"
+        >
+          <video
+            :ref="(element) => setLayerVideo(layer.clip.edl_id, element)"
+            :src="layer.src"
+            playsinline
+            muted
+            loop
+            preload="auto"
+            class="h-full w-full object-contain"
+          ></video>
+          <span
+            v-if="isLayerSelected(layer)"
+            class="absolute -bottom-1.5 -right-1.5 h-3.5 w-3.5 cursor-nwse-resize rounded-full border border-deep bg-brand shadow"
+            title="Tarik untuk mengubah ukuran"
+            @pointerdown="startLayerDrag($event, layer, 'scale')"
+          ></span>
+        </div>
+
+        <div
+          v-if="!hasVideoLayers && isAudioAroll"
           class="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-gradient-to-b from-panel/60 to-black p-6"
         >
           <div class="flex h-12 w-12 items-center justify-center rounded-card bg-brand/15 text-brand">
@@ -404,13 +621,13 @@ defineExpose({ audioEl, arollVideoEl, brollVideoEl })
         </div>
 
         <span
-          v-if="activeBroll"
+          v-if="topLayer"
           class="pointer-events-none absolute left-2 top-2 rounded-chip bg-deep/80 px-1.5 py-0.5 text-[9px] uppercase tracking-wide text-mist"
         >
-          B-Roll · {{ activeBroll.b_roll?.mood || 'klip' }}
+          {{ topLayer.track.id }} · {{ topLayer.clip.b_roll?.mood || 'klip' }}
         </span>
 
-        <div class="pointer-events-none absolute inset-0 z-20">
+        <div class="pointer-events-none absolute inset-0 z-40">
           <template v-for="clip in activeTextClips" :key="clip.id">
             <textarea
               v-if="editingId === clip.id"

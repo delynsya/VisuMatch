@@ -148,10 +148,18 @@ export const api = {
       }),
     }),
   logoutAll: () => apiRequest('/auth/logout-all', { method: 'POST', body: JSON.stringify({}) }),
-  requestEmailChange: (newEmail) =>
+  verifyCurrentEmail: (currentEmail) =>
+    apiRequest('/auth/change-email/verify-current', {
+      method: 'POST',
+      body: JSON.stringify({ current_email: currentEmail }),
+    }),
+  requestEmailChange: (currentEmail, newEmail) =>
     apiRequest('/auth/change-email/request', {
       method: 'POST',
-      body: JSON.stringify({ new_email: newEmail }),
+      body: JSON.stringify({
+        current_email: currentEmail,
+        new_email: newEmail,
+      }),
     }),
   verifyEmailChange: (code) =>
     apiRequest('/auth/change-email/verify', {
@@ -177,17 +185,19 @@ export const api = {
       body: JSON.stringify({ months, auto_renew: autoRenew }),
     }),
   startPremiumTrial: () => apiRequest('/billing/trial', { method: 'POST', body: JSON.stringify({}) }),
+  getTrialEligibility: () => apiRequest('/billing/trial/eligibility', { method: 'GET' }),
   getBillingTransactions: () => apiRequest('/billing/transactions', { method: 'GET' }),
   getBillingTransaction: (orderId) =>
     apiRequest(`/billing/transactions/${encodeURIComponent(orderId)}`, { method: 'GET' }),
-  simulateBilling: (orderId, transactionStatus, fraudStatus = 'accept') =>
-    apiRequest('/billing/dev/simulate', {
+  syncBillingTransaction: (orderId) =>
+    apiRequest(`/billing/transactions/${encodeURIComponent(orderId)}/sync`, {
       method: 'POST',
-      body: JSON.stringify({
-        order_id: orderId,
-        transaction_status: transactionStatus,
-        fraud_status: fraudStatus,
-      }),
+      body: JSON.stringify({}),
+    }),
+  cancelBillingTransaction: (orderId) =>
+    apiRequest(`/billing/transactions/${encodeURIComponent(orderId)}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({}),
     }),
 
   // Projects
@@ -242,11 +252,6 @@ export const api = {
   // Pipeline Status & Manual stages
   getPipelineStatus: (projectId) =>
     apiRequest(`/projects/${projectId}/pipeline-status`, { method: 'GET' }),
-  transcribe: (projectId, language = 'id') =>
-    apiRequest(`/projects/${projectId}/transcribe`, {
-      method: 'POST',
-      body: JSON.stringify({ language }),
-    }),
 
   // Timeline
   getTimeline: (projectId) =>
@@ -260,11 +265,16 @@ export const api = {
     apiRequest(`/timeline/${edlId}`, {
       method: 'DELETE',
     }),
-  regenerateTimeline: (edlId, keyword) =>
-    apiRequest(`/timeline/${edlId}/regenerate`, {
+  regenerateTimeline: (edlId, payload) => {
+    const body =
+      payload && typeof payload === 'object'
+        ? payload
+        : { keyword: payload || undefined }
+    return apiRequest(`/timeline/${edlId}/regenerate`, {
       method: 'POST',
-      body: JSON.stringify({ keyword: keyword || undefined }),
-    }),
+      body: JSON.stringify(body),
+    })
+  },
 
   // Search B-Roll & Add from search
   searchBroll: (params) => {

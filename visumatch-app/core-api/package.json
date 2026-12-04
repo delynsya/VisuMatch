@@ -11,6 +11,8 @@
     "prisma:migrate": "prisma migrate dev",
     "prisma:push": "prisma db push",
     "prisma:seed": "tsx prisma/seed.ts",
+    "admin:create": "tsx src/scripts/create-admin.ts",
+    "user:delete-demo": "tsx src/scripts/delete-demo-user.ts",
     "test": "vitest run"
   },
   "dependencies": {

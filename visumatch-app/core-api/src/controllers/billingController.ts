@@ -5,14 +5,12 @@ import { AppError } from '../utils/errors.js';
 import {
   billingCheckoutSchema,
   billingNotificationSchema,
-  billingSimulateSchema,
 } from '../schemas/index.js';
 import {
   createSnapTransaction,
   getMidtransStatus,
+  cancelMidtransTransaction,
   verifySignature,
-  computeSignature,
-  midtransServerKey,
   isMidtransConfigured,
 } from '../integrations/midtransClient.js';
 import {
@@ -21,6 +19,7 @@ import {
   buildOrderId,
   applyPremiumPurchase,
   effectivePlan,
+  trialEligibility,
   mapMidtransStatus,
   planLimits,
   type PaymentKind,
@@ -44,6 +43,7 @@ function serializeTransaction(transaction: {
   currency: string;
   status: string;
   payment_type: string | null;
+  snap_token: string | null;
   snap_redirect_url: string | null;
   auto_renew: boolean;
   created_at: Date;
@@ -59,6 +59,7 @@ function serializeTransaction(transaction: {
     currency: transaction.currency,
     status: transaction.status,
     payment_type: transaction.payment_type,
+    snap_token: transaction.snap_token,
     snap_redirect_url: transaction.snap_redirect_url,
     auto_renew: transaction.auto_renew,
     created_at: transaction.created_at,
@@ -80,14 +81,10 @@ export async function getPlansHandler(request: FastifyRequest, reply: FastifyRep
 export async function getBillingConfigHandler(request: FastifyRequest, reply: FastifyReply) {
   requireUser(request);
 
-  const clientKey =
-    config.midtransClientKey || (config.midtransMock ? 'SB-Mid-client-mock' : '');
-
   return reply.send({
-    client_key: clientKey,
+    client_key: config.midtransClientKey,
     snap_url: config.midtransSnapUrl,
     is_sandbox: config.midtransMode !== 'production',
-    mock: config.midtransMock,
     configured: isMidtransConfigured(),
   });
 }
@@ -149,7 +146,7 @@ export async function checkoutHandler(request: FastifyRequest, reply: FastifyRep
     });
 
     request.log.info(
-      { userId: current.userId, orderId, months, amount: pkg.amount, mock: snap.mock },
+      { userId: current.userId, orderId, months, amount: pkg.amount },
       'Billing checkout created',
     );
 
@@ -157,7 +154,6 @@ export async function checkoutHandler(request: FastifyRequest, reply: FastifyRep
       order_id: orderId,
       token: snap.token,
       redirect_url: snap.redirectUrl,
-      mock: snap.mock,
       amount: pkg.amount,
       currency: 'IDR',
       months: pkg.months,
@@ -174,18 +170,51 @@ export async function checkoutHandler(request: FastifyRequest, reply: FastifyRep
   }
 }
 
+export async function getTrialEligibilityHandler(request: FastifyRequest, reply: FastifyReply) {
+  const current = requireUser(request);
+
+  const user = await prisma.users.findUnique({
+    where: { user_id: current.userId },
+    select: {
+      plan: true,
+      plan_expires_at: true,
+      trial_used: true,
+      trial_used_at: true,
+      trial_ends_at: true,
+      ever_purchased: true,
+    },
+  });
+  if (!user) {
+    throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
+  }
+
+  return reply.send(trialEligibility(user));
+}
+
 export async function startTrialHandler(request: FastifyRequest, reply: FastifyReply) {
   const current = requireUser(request);
 
   const user = await prisma.users.findUnique({
     where: { user_id: current.userId },
-    select: { plan: true, plan_expires_at: true, trial_used_at: true },
+    select: {
+      plan: true,
+      plan_expires_at: true,
+      trial_used: true,
+      trial_used_at: true,
+      trial_ends_at: true,
+      ever_purchased: true,
+    },
   });
   if (!user) {
     throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
   }
-  if (user.trial_used_at) {
+
+  const eligibility = trialEligibility(user);
+  if (eligibility.trial_used) {
     throw new AppError(409, 'TRIAL_ALREADY_USED', 'Masa coba Premium hanya dapat diklaim satu kali per akun');
+  }
+  if (eligibility.ever_purchased) {
+    throw new AppError(409, 'TRIAL_NOT_AVAILABLE', 'Masa coba hanya untuk akun yang belum pernah berlangganan');
   }
   if (effectivePlan(user) === 'premium') {
     throw new AppError(409, 'ALREADY_PREMIUM', 'Akun Anda sudah Premium');
@@ -224,6 +253,7 @@ export async function startTrialHandler(request: FastifyRequest, reply: FastifyR
   return reply.status(201).send({
     message: `Masa coba Premium ${config.premiumTrialDays} hari dimulai`,
     user: serializeUser(updated),
+    trial: trialEligibility(updated),
   });
 }
 
@@ -267,6 +297,79 @@ export interface MidtransNotificationPayload {
   payment_type?: string | null;
 }
 
+interface TransactionStatusInput {
+  status: PaymentStatus;
+  rawStatus: string;
+  transactionId: string | null;
+  paymentType: string | null;
+}
+
+async function applyTransactionStatus(
+  transaction: {
+    transaction_id: number;
+    order_id: string;
+    user_id: number;
+    kind: string;
+    duration_months: number;
+    auto_renew: boolean;
+    midtrans_transaction_id: string | null;
+    payment_type: string | null;
+    status: string;
+  },
+  input: TransactionStatusInput,
+  logger: FastifyBaseLogger,
+): Promise<void> {
+  // Once paid, never downgrade the row from a late pending/expire callback.
+  if (transaction.status === 'paid') return;
+
+  if (input.status === 'paid') {
+    const updated = await prisma.paymentTransaction.updateMany({
+      where: { transaction_id: transaction.transaction_id, status: { not: 'paid' } },
+      data: {
+        status: 'paid',
+        raw_status: input.rawStatus,
+        midtrans_transaction_id: input.transactionId,
+        payment_type: input.paymentType,
+        paid_at: new Date(),
+      },
+    });
+
+    if (updated.count > 0) {
+      const kind = (['purchase', 'trial', 'renewal'].includes(transaction.kind)
+        ? transaction.kind
+        : 'purchase') as PaymentKind;
+
+      await applyPremiumPurchase({
+        userId: transaction.user_id,
+        kind,
+        months: transaction.duration_months,
+        autoRenew: transaction.auto_renew,
+      });
+
+      logger.info(
+        {
+          orderId: transaction.order_id,
+          userId: transaction.user_id,
+          kind,
+          months: transaction.duration_months,
+        },
+        'Payment settled and premium applied',
+      );
+    }
+    return;
+  }
+
+  await prisma.paymentTransaction.updateMany({
+    where: { transaction_id: transaction.transaction_id, status: { not: 'paid' } },
+    data: {
+      status: input.status,
+      raw_status: input.rawStatus,
+      midtrans_transaction_id: input.transactionId,
+      payment_type: input.paymentType,
+    },
+  });
+}
+
 export async function processMidtransNotification(
   payload: MidtransNotificationPayload,
   logger: FastifyBaseLogger,
@@ -305,7 +408,8 @@ export async function processMidtransNotification(
   let transactionId = payload.transaction_id ?? transaction.midtrans_transaction_id;
   let paymentType = payload.payment_type ?? transaction.payment_type;
 
-  if (!config.midtransMock && config.midtransVerifyStatus) {
+  // Trust the authoritative Core API status when available.
+  if (config.midtransVerifyStatus) {
     const remote = await getMidtransStatus(payload.order_id);
     if (remote) {
       status = mapMidtransStatus(remote.transactionStatus, remote.fraudStatus);
@@ -315,51 +419,11 @@ export async function processMidtransNotification(
     }
   }
 
-  if (status === 'paid') {
-    const updated = await prisma.paymentTransaction.updateMany({
-      where: { transaction_id: transaction.transaction_id, status: { not: 'paid' } },
-      data: {
-        status: 'paid',
-        raw_status: rawStatus,
-        midtrans_transaction_id: transactionId,
-        payment_type: paymentType,
-        paid_at: new Date(),
-      },
-    });
-
-    if (updated.count > 0) {
-      const kind = (['purchase', 'trial', 'renewal'].includes(transaction.kind)
-        ? transaction.kind
-        : 'purchase') as PaymentKind;
-
-      await applyPremiumPurchase({
-        userId: transaction.user_id,
-        kind,
-        months: transaction.duration_months,
-        autoRenew: transaction.auto_renew,
-      });
-
-      logger.info(
-        {
-          orderId: transaction.order_id,
-          userId: transaction.user_id,
-          kind,
-          months: transaction.duration_months,
-        },
-        'Payment settled and premium applied',
-      );
-    }
-  } else {
-    await prisma.paymentTransaction.updateMany({
-      where: { transaction_id: transaction.transaction_id, status: { not: 'paid' } },
-      data: {
-        status,
-        raw_status: rawStatus,
-        midtrans_transaction_id: transactionId,
-        payment_type: paymentType,
-      },
-    });
-  }
+  await applyTransactionStatus(
+    transaction,
+    { status, rawStatus, transactionId, paymentType },
+    logger,
+  );
 
   return { status, order_id: transaction.order_id };
 }
@@ -378,48 +442,121 @@ export async function notificationHandler(request: FastifyRequest, reply: Fastif
   return reply.send({ status: 'ok', order_id: result.order_id, transaction_status: result.status });
 }
 
-export async function devSimulateHandler(request: FastifyRequest, reply: FastifyReply) {
-  requireUser(request);
-
-  if (config.nodeEnv === 'production' || !config.midtransMock) {
-    throw new AppError(404, 'NOT_FOUND', 'Endpoint simulasi hanya tersedia pada mode development + mock');
-  }
-
-  const parseResult = billingSimulateSchema.safeParse(request.body);
-  if (!parseResult.success) {
-    throw parseResult.error;
-  }
-
-  const { order_id, transaction_status, fraud_status } = parseResult.data;
+/**
+ * Polling fallback for localhost development where Midtrans cannot reach the
+ * webhook. Pulls the authoritative status straight from the Core API.
+ */
+export async function syncTransactionHandler(request: FastifyRequest, reply: FastifyReply) {
+  const current = requireUser(request);
+  const { orderId } = request.params as { orderId: string };
 
   const transaction = await prisma.paymentTransaction.findUnique({
-    where: { order_id },
+    where: { order_id: orderId },
   });
-  if (!transaction || transaction.user_id !== request.user!.userId) {
+
+  if (!transaction || transaction.user_id !== current.userId) {
     throw new AppError(404, 'TRANSACTION_NOT_FOUND', 'Transaksi tidak ditemukan');
   }
 
-  const grossAmount = `${transaction.gross_amount ?? transaction.amount}.00`;
-  const statusCode = transaction_status === 'settlement' ? '200' : '201';
-  const signature_key = computeSignature(order_id, statusCode, grossAmount, midtransServerKey());
+  if (transaction.status === 'paid') {
+    return reply.send({ transaction: serializeTransaction(transaction), synced: false });
+  }
 
-  const result = await processMidtransNotification(
-    {
-      order_id,
-      status_code: statusCode,
-      gross_amount: grossAmount,
-      signature_key,
-      transaction_status,
-      fraud_status: fraud_status || 'accept',
-      transaction_id: `mock-${order_id}`,
-      payment_type: 'mock',
-    },
-    request.log,
-  );
+  const remote = await getMidtransStatus(orderId);
+  if (remote) {
+    const status = mapMidtransStatus(remote.transactionStatus, remote.fraudStatus);
+    await applyTransactionStatus(
+      transaction,
+      {
+        status,
+        rawStatus: remote.transactionStatus,
+        transactionId: remote.transactionId,
+        paymentType: remote.paymentType,
+      },
+      request.log,
+    );
+  }
 
+  const refreshed = await prisma.paymentTransaction.findUnique({ where: { order_id: orderId } });
   return reply.send({
-    status: 'ok',
-    simulated: transaction_status,
-    transaction_status: result.status,
+    transaction: serializeTransaction(refreshed ?? transaction),
+    synced: Boolean(remote),
   });
+}
+
+/**
+ * Cancel a pending transaction. Requires the Midtrans Server Key to have the
+ * "Cancel" permission enabled; otherwise Midtrans returns 401/403 and we surface
+ * a clear message.
+ */
+export async function cancelTransactionHandler(request: FastifyRequest, reply: FastifyReply) {
+  const current = requireUser(request);
+  const { orderId } = request.params as { orderId: string };
+
+  const transaction = await prisma.paymentTransaction.findUnique({
+    where: { order_id: orderId },
+  });
+
+  if (!transaction || transaction.user_id !== current.userId) {
+    throw new AppError(404, 'TRANSACTION_NOT_FOUND', 'Transaksi tidak ditemukan');
+  }
+
+  if (transaction.status === 'paid') {
+    throw new AppError(409, 'TRANSACTION_ALREADY_PAID', 'Transaksi sudah lunas dan tidak dapat dibatalkan');
+  }
+
+  if (transaction.status === 'cancelled') {
+    return reply.send({ transaction: serializeTransaction(transaction), cancelled: false });
+  }
+
+  if (transaction.status !== 'pending') {
+    throw new AppError(409, 'TRANSACTION_NOT_PENDING', 'Hanya transaksi pending yang dapat dibatalkan');
+  }
+
+  const result = await cancelMidtransTransaction(orderId);
+  if (!result.ok) {
+    // The transaction may already be expired/cancelled at Midtrans. Refresh the
+    // authoritative status before surfacing an error so the history is correct.
+    const remote = await getMidtransStatus(orderId);
+    if (remote) {
+      const status = mapMidtransStatus(remote.transactionStatus, remote.fraudStatus);
+      if (['expired', 'cancelled', 'failed', 'paid'].includes(status)) {
+        await applyTransactionStatus(
+          transaction,
+          {
+            status,
+            rawStatus: remote.transactionStatus,
+            transactionId: remote.transactionId,
+            paymentType: remote.paymentType,
+          },
+          request.log,
+        );
+        const refreshed = await prisma.paymentTransaction.findUnique({
+          where: { order_id: orderId },
+        });
+        return reply.send({
+          transaction: serializeTransaction(refreshed ?? transaction),
+          cancelled: status === 'cancelled',
+        });
+      }
+    }
+
+    throw new AppError(
+      502,
+      'PAYMENT_CANCEL_FAILED',
+      `Gagal membatalkan transaksi di Midtrans: ${result.message || 'tidak diketahui'}`,
+    );
+  }
+
+  const updated = await prisma.paymentTransaction.update({
+    where: { order_id: orderId },
+    data: {
+      status: 'cancelled',
+      raw_status: result.transactionStatus || 'cancel',
+    },
+  });
+
+  request.log.info({ orderId, userId: current.userId }, 'Pending payment cancelled');
+
+  return reply.send({ transaction: serializeTransaction(updated), cancelled: true });
 }

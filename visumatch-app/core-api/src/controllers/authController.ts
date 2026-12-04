@@ -23,21 +23,30 @@ export function serializeUser(user: {
   avatar_updated_at?: Date | null;
   pending_email?: string | null;
   auto_renew?: boolean;
+  trial_used?: boolean | null;
   trial_used_at?: Date | null;
+  trial_started_at?: Date | null;
+  trial_ends_at?: Date | null;
+  ever_purchased?: boolean | null;
   created_at?: Date;
 }) {
   return {
     user_id: user.user_id,
     username: user.username,
-    email: user.email,
+    // Email is only exposed masked so the raw address never reaches the client.
+    masked_email: user.email ? maskEmail(user.email) : null,
+    masked_pending_email: user.pending_email ? maskEmail(user.pending_email) : null,
     role: user.role,
     plan: user.plan,
     plan_expires_at: user.plan_expires_at ?? null,
     avatar_updated_at: user.avatar_updated_at ?? null,
-    pending_email: user.pending_email ?? null,
     has_pending_email: Boolean(user.pending_email),
     auto_renew: Boolean(user.auto_renew),
+    trial_used: Boolean(user.trial_used || user.trial_used_at),
     trial_used_at: user.trial_used_at ?? null,
+    trial_started_at: user.trial_started_at ?? null,
+    trial_ends_at: user.trial_ends_at ?? null,
+    ever_purchased: Boolean(user.ever_purchased),
     created_at: user.created_at,
   };
 }
@@ -410,7 +419,11 @@ export async function meHandler(request: FastifyRequest, reply: FastifyReply) {
       avatar_updated_at: true,
       pending_email: true,
       auto_renew: true,
+      trial_used: true,
       trial_used_at: true,
+      trial_started_at: true,
+      trial_ends_at: true,
+      ever_purchased: true,
       created_at: true,
     },
   });

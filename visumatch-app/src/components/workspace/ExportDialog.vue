@@ -20,6 +20,7 @@ const props = defineProps({
   open: { type: Boolean, default: false },
   projectId: { type: [String, Number], default: null },
   projectName: { type: String, default: '' },
+  beforeExport: { type: Function, default: null },
 })
 
 const emit = defineEmits(['close', 'export-timeline'])
@@ -167,6 +168,9 @@ const handleStart = async () => {
   errorMessage.value = ''
   job.value = null
   try {
+    if (props.beforeExport) {
+      await props.beforeExport()
+    }
     const res = await api.startExport(props.projectId, {
       resolution: resolution.value,
       file_name: fileName.value.trim(),

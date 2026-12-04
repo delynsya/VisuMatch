@@ -173,13 +173,57 @@ export async function applyPremiumPurchase(params: {
     premium_expiry_notified_at: null,
   };
   if (params.kind === 'trial') {
+    data.trial_used = true;
     data.trial_used_at = now;
+    data.trial_started_at = now;
+    data.trial_ends_at = expiresAt;
+  } else {
+    // A paid purchase (or renewal) permanently marks the account as a buyer,
+    // so the trial offer never shows again.
+    data.ever_purchased = true;
   }
 
   return prisma.users.update({
     where: { user_id: params.userId },
     data,
   });
+}
+
+export interface TrialEligibility {
+  /** True only when the account can still claim the one-time free trial. */
+  eligible: boolean;
+  /** True when the trial was already used but no purchase exists yet. */
+  offer_upgrade: boolean;
+  trial_days: number;
+  trial_used: boolean;
+  ever_purchased: boolean;
+  trial_ends_at: Date | null;
+  trial_active: boolean;
+}
+
+export function trialEligibility(user: {
+  plan: string;
+  plan_expires_at?: Date | null;
+  trial_used?: boolean | null;
+  trial_used_at?: Date | null;
+  trial_ends_at?: Date | null;
+  ever_purchased?: boolean | null;
+}): TrialEligibility {
+  const plan = effectivePlan(user);
+  const trialUsed = Boolean(user.trial_used || user.trial_used_at);
+  const everPurchased = Boolean(user.ever_purchased);
+  const trialEndsAt = user.trial_ends_at ?? null;
+  const trialActive = plan === 'premium' && !everPurchased && Boolean(trialEndsAt);
+
+  return {
+    eligible: plan === 'free' && !trialUsed && !everPurchased,
+    offer_upgrade: plan === 'free' && trialUsed && !everPurchased,
+    trial_days: config.premiumTrialDays,
+    trial_used: trialUsed,
+    ever_purchased: everPurchased,
+    trial_ends_at: trialEndsAt,
+    trial_active: trialActive,
+  };
 }
 
 export async function cancelAutoRenew(userId: number) {

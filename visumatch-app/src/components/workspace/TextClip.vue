@@ -18,17 +18,23 @@ const MIN_DURATION = 0.2
 const mode = ref(null)
 const previewStart = ref(props.clip.start)
 const previewEnd = ref(props.clip.end)
+const previewFadeIn = ref(props.clip.fadeIn || 0)
+const previewFadeOut = ref(props.clip.fadeOut || 0)
 let originX = 0
 let baseStart = 0
 let baseEnd = 0
+let baseFadeIn = 0
+let baseFadeOut = 0
 let moved = false
 
 watch(
-  () => [props.clip.start, props.clip.end],
+  () => [props.clip.start, props.clip.end, props.clip.fadeIn, props.clip.fadeOut],
   () => {
     if (mode.value) return
     previewStart.value = props.clip.start
     previewEnd.value = props.clip.end
+    previewFadeIn.value = props.clip.fadeIn || 0
+    previewFadeOut.value = props.clip.fadeOut || 0
   },
 )
 
@@ -36,6 +42,16 @@ const left = computed(() => `${previewStart.value * props.pxPerSecond}px`)
 const width = computed(
   () =>
     `${Math.max((previewEnd.value - previewStart.value) * props.pxPerSecond, 8)}px`,
+)
+
+const previewLength = computed(() =>
+  Math.max(0, previewEnd.value - previewStart.value),
+)
+const fadeInPx = computed(
+  () => Math.min(previewFadeIn.value, previewLength.value) * props.pxPerSecond,
+)
+const fadeOutPx = computed(
+  () => Math.min(previewFadeOut.value, previewLength.value) * props.pxPerSecond,
 )
 
 const title = computed(
@@ -63,6 +79,22 @@ const onMove = (event) => {
   if (!mode.value) return
   const delta = (event.clientX - originX) / props.pxPerSecond
   if (Math.abs(event.clientX - originX) > 2) moved = true
+
+  if (mode.value === 'fade-in') {
+    previewFadeIn.value = Math.min(
+      Math.max(0, baseFadeIn + delta),
+      previewLength.value,
+    )
+    return
+  }
+
+  if (mode.value === 'fade-out') {
+    previewFadeOut.value = Math.min(
+      Math.max(0, baseFadeOut - delta),
+      previewLength.value,
+    )
+    return
+  }
 
   if (mode.value === 'move') {
     const length = baseEnd - baseStart
@@ -100,6 +132,28 @@ const stopListening = () => {
 
 const onUp = () => {
   stopListening()
+  const currentMode = mode.value
+
+  if (currentMode === 'fade-in' || currentMode === 'fade-out') {
+    const changedFade =
+      moved &&
+      (Math.abs(previewFadeIn.value - baseFadeIn) > 0.01 ||
+        Math.abs(previewFadeOut.value - baseFadeOut) > 0.01)
+    if (changedFade) {
+      emit('patch', {
+        id: props.clip.id,
+        fadeIn: Math.round(previewFadeIn.value * 100) / 100,
+        fadeOut: Math.round(previewFadeOut.value * 100) / 100,
+      })
+    } else {
+      previewFadeIn.value = props.clip.fadeIn || 0
+      previewFadeOut.value = props.clip.fadeOut || 0
+    }
+    mode.value = null
+    moved = false
+    return
+  }
+
   const changed =
     moved &&
     (Math.abs(previewStart.value - baseStart) > 0.001 ||
@@ -128,8 +182,12 @@ const beginDrag = (event, nextMode) => {
   originX = event.clientX
   baseStart = props.clip.start
   baseEnd = props.clip.end
+  baseFadeIn = props.clip.fadeIn || 0
+  baseFadeOut = props.clip.fadeOut || 0
   previewStart.value = baseStart
   previewEnd.value = baseEnd
+  previewFadeIn.value = baseFadeIn
+  previewFadeOut.value = baseFadeOut
   moved = false
   window.addEventListener('pointermove', onMove)
   window.addEventListener('pointerup', onUp)
@@ -160,6 +218,34 @@ onBeforeUnmount(stopListening)
       :class="{ 'opacity-100': selected }"
       @pointerdown.stop="beginDrag($event, 'right')"
     ></span>
+
+    <div
+      v-if="fadeInPx > 0"
+      class="pointer-events-none absolute inset-0 z-10 bg-deep/45"
+      :style="{ clipPath: `polygon(0 0, ${fadeInPx}px 0, 0 100%)` }"
+    ></div>
+    <div
+      v-if="fadeOutPx > 0"
+      class="pointer-events-none absolute inset-0 z-10 bg-deep/45"
+      :style="{ clipPath: `polygon(calc(100% - ${fadeOutPx}px) 0, 100% 0, 100% 100%)` }"
+    ></div>
+
+    <button
+      type="button"
+      class="absolute left-0 top-0 z-30 h-2.5 w-2.5 cursor-ew-resize rounded-full border border-deep bg-brand"
+      :class="{ 'opacity-100': selected, 'opacity-0 group-hover:opacity-100': !selected }"
+      title="Geser untuk fade in"
+      aria-label="Atur fade in"
+      @pointerdown.stop="beginDrag($event, 'fade-in')"
+    ></button>
+    <button
+      type="button"
+      class="absolute right-0 top-0 z-30 h-2.5 w-2.5 cursor-ew-resize rounded-full border border-deep bg-brand"
+      :class="{ 'opacity-100': selected, 'opacity-0 group-hover:opacity-100': !selected }"
+      title="Geser untuk fade out"
+      aria-label="Atur fade out"
+      @pointerdown.stop="beginDrag($event, 'fade-out')"
+    ></button>
 
     <Type class="hidden h-3 w-3 shrink-0 opacity-80 sm:block" />
     <span class="min-w-0 flex-1 truncate text-[11px] font-semibold">

@@ -1,13 +1,95 @@
-import asyncio
+﻿import asyncio
 import os
+import re
 import subprocess
 import tempfile
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import List, Optional
+
 from app.core.config import settings
 from app.core.errors import STTFailedException, UnsupportedMediaException
 from app.schemas.api_models import TranscribeResponse, TranscribeSegment
+
+HALLUCINATION_EXACT = {
+    "",
+    "...",
+    "â€¦",
+    "â™ª",
+    "musik",
+    "music",
+    "[musik]",
+    "[music]",
+    "(musik)",
+    "(music)",
+    "thank you",
+    "thanks",
+    "thank you for watching",
+    "thanks for watching",
+    "please subscribe",
+    "like and subscribe",
+    "subscribe",
+    "terima kasih",
+    "sampai jumpa",
+}
+
+HALLUCINATION_PATTERNS = (
+    re.compile(r"^(terima kasih|thanks?)\b.*(menonton|mendengarkan|watch)", re.IGNORECASE),
+    re.compile(r"^(jangan lupa )?(like|subscribe|subrek|subcribe)", re.IGNORECASE),
+    re.compile(r"^sampai jumpa", re.IGNORECASE),
+    re.compile(r"^selamat datang di (channel|video)", re.IGNORECASE),
+    re.compile(r"^(this is|it's) (a |an )?(music|song)", re.IGNORECASE),
+    re.compile(r"^(instrumental|musik|music) (only|instrumental)", re.IGNORECASE),
+)
+
+
+def _normalize_text(value: str) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _word_tokens(text: str) -> List[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _looks_like_hallucination(text: str) -> bool:
+    normalized = _normalize_text(text)
+    lowered = normalized.lower()
+    if lowered in HALLUCINATION_EXACT:
+        return True
+    if not re.search(r"[a-zA-Z0-9]", normalized):
+        return True
+    if any(pattern.search(normalized) for pattern in HALLUCINATION_PATTERNS):
+        return True
+
+    words = _word_tokens(normalized)
+    if len(words) >= 3 and len(set(words)) == 1:
+        return True
+    if len(words) >= 4 and (len(set(words)) / len(words)) < 0.35:
+        return True
+    return False
+
+
+def _segment_is_speech(
+    segment,
+    text: str,
+    previous_text: str,
+) -> bool:
+    if not text or _looks_like_hallucination(text):
+        return False
+    if previous_text and text.lower() == previous_text.lower():
+        return False
+
+    no_speech = float(getattr(segment, "no_speech_prob", 0.0) or 0.0)
+    avg_logprob = float(getattr(segment, "avg_logprob", 0.0) or 0.0)
+    compression = float(getattr(segment, "compression_ratio", 1.0) or 1.0)
+
+    if no_speech >= 0.6 and avg_logprob < -0.6:
+        return False
+    if avg_logprob < -1.5:
+        return False
+    if compression >= 2.4:
+        return False
+    return True
 
 
 class BaseSTTService(ABC):
@@ -76,23 +158,34 @@ class FasterWhisperSTTService(BaseSTTService):
             segments_gen, info = self._model.transcribe(
                 str(wav_path),
                 language=language if language else None,
-                beam_size=5
+                beam_size=5,
+                vad_filter=True,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.6,
+                log_prob_threshold=-1.0,
+                compression_ratio_threshold=2.4,
             )
             segments: List[TranscribeSegment] = []
-            for s in segments_gen:
-                clean_text = s.text.strip()
-                if clean_text:
-                    segments.append(
-                        TranscribeSegment(
-                            start=round(float(s.start), 2),
-                            end=round(float(s.end), 2),
-                            text=clean_text
-                        )
-                    )
+            previous_text = ""
+            for segment in segments_gen:
+                clean_text = _normalize_text(segment.text)
+                if not _segment_is_speech(segment, clean_text, previous_text):
+                    continue
+                start = round(max(0.0, float(segment.start)), 2)
+                end = round(max(start, float(segment.end)), 2)
+                if end - start <= 0:
+                    continue
+                segments.append(
+                    TranscribeSegment(start=start, end=end, text=clean_text)
+                )
+                previous_text = clean_text
+
+            duration = round(max(0.0, float(info.duration or 0.0)), 2)
+
             return TranscribeResponse(
-                duration=round(float(info.duration), 2),
+                duration=duration,
                 language=info.language or (language or "id"),
-                segments=segments
+                segments=segments,
             )
         except Exception as e:
             raise STTFailedException(f"Transcribe execution error: {str(e)}")
@@ -106,7 +199,7 @@ class FasterWhisperSTTService(BaseSTTService):
                     TranscribeSegment(start=0.0, end=4.2, text="Mock transcription segment one."),
                     TranscribeSegment(start=4.5, end=8.0, text="Mock transcription segment two."),
                     TranscribeSegment(start=8.2, end=12.5, text="Mock transcription segment three.")
-                ]
+                ],
             )
 
         async with self._semaphore:

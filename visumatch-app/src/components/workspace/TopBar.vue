@@ -11,6 +11,7 @@ import {
   Save,
   Undo2,
   Upload,
+  UserRound,
   WandSparkles,
 } from 'lucide-vue-next'
 import logoImage from '../../assets/Logo.png'
@@ -39,6 +40,7 @@ const emit = defineEmits([
   'open-ai',
   'toggle-left',
   'toggle-right',
+  'open-settings',
 ])
 
 const draftName = ref(props.projectName)
@@ -240,6 +242,16 @@ const stateClass = (state) => {
       >
         <Download class="h-3.5 w-3.5" />
         <span>Export</span>
+      </button>
+
+      <button
+        type="button"
+        class="flex h-9 w-9 items-center justify-center rounded-chip text-mist transition-colors hover:bg-raise hover:text-ink"
+        title="Pengaturan akun"
+        aria-label="Pengaturan akun"
+        @click="emit('open-settings')"
+      >
+        <UserRound class="h-4 w-4" />
       </button>
 
       <button

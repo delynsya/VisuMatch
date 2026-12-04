@@ -57,6 +57,7 @@ export const timelineFromSearchSchema = z.object({
   source: z.enum(['external', 'internal']),
   provider: z.string().optional(),
   external_id: z.string().optional(),
+  tags: z.array(z.string()).optional(),
   asset_id: z.number().int().optional(),
   preview_url: z.string().url().optional(),
   q: z.string().optional(),
@@ -73,6 +74,11 @@ export const patchTimelineSchema = z.object({
 
 export const regenerateTimelineSchema = z.object({
   keyword: z.string().optional(),
+  preview_url: z.string().url().optional(),
+  provider: z.string().optional(),
+  external_id: z.string().optional(),
+  tags: z.array(z.string()).optional(),
+  search_query: z.string().optional(),
 });
 
 export const localAssetTimelineSchema = z.object({
@@ -130,7 +136,12 @@ export const changePasswordSchema = z.object({
   new_password: strongPasswordSchema,
 });
 
+export const changeEmailCurrentSchema = z.object({
+  current_email: z.string().trim().email('Format email tidak valid').max(255),
+});
+
 export const changeEmailRequestSchema = z.object({
+  current_email: z.string().trim().email('Format email tidak valid').max(255),
   new_email: z.string().trim().email('Format email tidak valid').max(255),
 });
 
@@ -162,8 +173,3 @@ export const billingNotificationSchema = z.object({
   payment_type: z.string().optional().nullable(),
 });
 
-export const billingSimulateSchema = z.object({
-  order_id: z.string().min(1).max(64),
-  transaction_status: z.enum(['settlement', 'capture', 'pending', 'deny', 'expire', 'cancel', 'failure']),
-  fraud_status: z.enum(['accept', 'challenge', 'deny']).optional(),
-});

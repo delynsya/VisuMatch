@@ -22,6 +22,10 @@ export function useAuth() {
   const isPremium = computed(() => plan.value === 'premium')
   const planExpiresAt = computed(() => user.value?.plan_expires_at || null)
   const hasPendingEmail = computed(() => Boolean(user.value?.has_pending_email))
+  const maskedEmail = computed(() => user.value?.masked_email || '')
+  const maskedPendingEmail = computed(
+    () => user.value?.masked_pending_email || '',
+  )
 
   const avatarUrl = computed(() => {
     const version = user.value?.avatar_updated_at
@@ -137,6 +141,8 @@ export function useAuth() {
     isPremium,
     planExpiresAt,
     hasPendingEmail,
+    maskedEmail,
+    maskedPendingEmail,
     avatarUrl,
     isAuthenticated,
     setAuth,

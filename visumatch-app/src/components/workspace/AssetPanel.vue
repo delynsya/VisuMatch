@@ -1,6 +1,7 @@
-<script setup>
+﻿<script setup>
 import { computed, ref } from 'vue'
 import {
+  Blend,
   Film,
   FolderArchive,
   LoaderCircle,
@@ -14,8 +15,9 @@ import {
   WandSparkles,
 } from 'lucide-vue-next'
 import WaveformBars from './WaveformBars.vue'
+import TransitionPresetCard from './TransitionPresetCard.vue'
 import { isAudioFileName, resolveClipPreviewUrl } from '../../utils/media'
-import { TEXT_PRESETS } from '../../utils/textOverlay'
+import { TRANSITION_PRESETS } from '../../utils/transitions'
 
 const props = defineProps({
   activeTab: { type: String, default: 'ai' },
@@ -24,6 +26,8 @@ const props = defineProps({
   isSearching: { type: Boolean, default: false },
   searchResults: { type: Array, default: () => [] },
   searchWarnings: { type: Array, default: () => [] },
+  searchMessage: { type: String, default: '' },
+  searchSuggestions: { type: Array, default: () => [] },
   aiClips: { type: Array, default: () => [] },
   internalAssets: { type: Array, default: () => [] },
   isLoadingInternal: { type: Boolean, default: false },
@@ -33,12 +37,6 @@ const props = defineProps({
   isGeneratingBroll: { type: Boolean, default: false },
   textClips: { type: Array, default: () => [] },
   selectedTextClip: { type: Object, default: null },
-  isAutoCaptioning: { type: Boolean, default: false },
-  captionDrafts: { type: Array, default: () => [] },
-  captionLanguage: { type: String, default: 'id' },
-  captionPreset: { type: String, default: 'classic-bottom' },
-  captionMessage: { type: String, default: '' },
-  captionError: { type: String, default: '' },
 })
 
 const emit = defineEmits([
@@ -46,6 +44,7 @@ const emit = defineEmits([
   'update:searchQuery',
   'update:searchSource',
   'search',
+  'search-suggestion',
   'add-item',
   'add-internal',
   'refresh-internal',
@@ -53,12 +52,8 @@ const emit = defineEmits([
   'select-clip',
   'upload-aroll',
   'add-text',
-  'auto-caption',
-  'apply-captions',
-  'update:captionLanguage',
-  'update:captionPreset',
-  'update:captionDraft',
   'select-text',
+  'apply-transition',
 ])
 
 const searchInput = ref(null)
@@ -68,12 +63,38 @@ const tabs = [
   { key: 'search', label: 'Cari', icon: Search },
   { key: 'audio', label: 'Audio', icon: Music },
   { key: 'text', label: 'Teks', icon: Type },
+  { key: 'transition', label: 'Transisi', icon: Blend },
 ]
+
+const applyTransition = (type) => {
+  emit('apply-transition', {
+    edlId: props.selectedClip?.edl_id || null,
+    type,
+  })
+}
 
 const audioAssets = computed(() =>
   props.internalAssets.filter((asset) =>
     isAudioFileName(asset.file_name || asset.title || asset.file_type),
   ),
+)
+
+const warningText = (warning) => {
+  if (warning === 'EXTERNAL_PROVIDER_NOT_CONFIGURED') {
+    return 'Penyedia stok video belum dikonfigurasi. Hubungi admin untuk mengisi API key Pexels/Pixabay.'
+  }
+  if (warning === 'COPYRIGHT_CHARACTER_UNAVAILABLE') return ''
+  if (warning.startsWith('EXTERNAL_SEARCH_FAILED:')) {
+    return `Pencarian eksternal gagal: ${warning.slice('EXTERNAL_SEARCH_FAILED:'.length).trim()}`
+  }
+  if (warning.startsWith('INTERNAL_SEARCH_FAILED:')) {
+    return 'Pencarian aset internal gagal.'
+  }
+  return warning
+}
+
+const visibleWarnings = computed(() =>
+  props.searchWarnings.map(warningText).filter(Boolean),
 )
 
 const sourceOptions = [
@@ -175,7 +196,7 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
       </button>
     </div>
 
-    <div class="mx-2 grid shrink-0 grid-cols-4 gap-1 rounded-card bg-deep/60 p-1">
+    <div class="mx-2 grid shrink-0 grid-cols-5 gap-1 rounded-card bg-deep/60 p-1">
       <button
         v-for="tab in tabs"
         :key="tab.key"
@@ -316,8 +337,26 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
             </button>
           </div>
 
-          <div v-if="searchWarnings.length" class="space-y-1 rounded-chip bg-raise/70 p-2 text-[10px] leading-relaxed text-ochre">
-            <p v-for="warning in searchWarnings" :key="warning">{{ warning }}</p>
+          <div v-if="visibleWarnings.length" class="space-y-1 rounded-chip bg-raise/70 p-2 text-[10px] leading-relaxed text-ochre">
+            <p v-for="warning in visibleWarnings" :key="warning">{{ warning }}</p>
+          </div>
+
+          <div
+            v-if="searchMessage"
+            class="rounded-chip border border-ochre/40 bg-ochre/10 p-2 text-[10px] leading-relaxed text-ochre"
+          >
+            <p>{{ searchMessage }}</p>
+            <div v-if="searchSuggestions.length" class="mt-1.5 flex flex-wrap gap-1">
+              <button
+                v-for="suggestion in searchSuggestions"
+                :key="suggestion"
+                type="button"
+                class="rounded-chip border border-ochre/40 bg-panel px-1.5 py-0.5 text-[10px] text-ink transition-colors hover:border-brand hover:text-brand"
+                @click="emit('search-suggestion', suggestion)"
+              >
+                {{ suggestion }}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -329,10 +368,29 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
 
           <div v-else-if="searchResults.length === 0" class="py-12 text-center">
             <Search class="mx-auto mb-2 h-6 w-6 text-mist" />
-            <p class="text-sm font-medium text-ink">Belum ada hasil</p>
-            <p class="mt-1 text-[11px] leading-relaxed text-mist">
-              Telusuri katalog Pexels, Pixabay, atau aset studio internal.
+            <p class="text-sm font-medium text-ink">
+              {{ searchMessage ? 'Tidak ada hasil yang cocok' : 'Belum ada hasil' }}
             </p>
+            <p class="mt-1 text-[11px] leading-relaxed text-mist">
+              {{
+                searchMessage ||
+                'Telusuri katalog Pexels, Pixabay, atau aset studio internal.'
+              }}
+            </p>
+            <div
+              v-if="searchSuggestions.length"
+              class="mt-3 flex flex-wrap justify-center gap-1.5"
+            >
+              <button
+                v-for="suggestion in searchSuggestions"
+                :key="suggestion"
+                type="button"
+                class="rounded-chip border border-edge bg-raise px-2 py-1 text-[10px] text-ink transition-colors hover:border-brand hover:text-brand"
+                @click="emit('search-suggestion', suggestion)"
+              >
+                {{ suggestion }}
+              </button>
+            </div>
           </div>
 
           <div v-else class="grid grid-cols-2 gap-2">
@@ -447,7 +505,7 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
             <div class="min-w-0 flex-1">
               <p class="truncate text-xs font-medium text-ink">{{ asset.title }}</p>
               <p class="font-mono text-[10px] text-mist">
-                {{ asset.file_type || 'Audio' }}<span v-if="asset.duration"> · {{ asset.duration }}s</span>
+                {{ asset.file_type || 'Audio' }}<span v-if="asset.duration"> Â· {{ asset.duration }}s</span>
               </p>
             </div>
             <button
@@ -465,6 +523,40 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
         </div>
       </div>
 
+      <div v-else-if="activeTab === 'transition'" class="space-y-3 p-3">
+        <div class="rounded-card border border-edge bg-raise/60 p-3">
+          <div class="mb-1 flex items-center gap-1.5">
+            <Blend class="h-3.5 w-3.5 text-brand" />
+            <span class="text-[11px] font-semibold uppercase tracking-wide text-mist">
+              Transisi
+            </span>
+          </div>
+          <p class="text-[10px] leading-relaxed text-mist">
+            Seret preset ke batas dua klip yang bersebelahan, atau pilih klip lalu klik preset
+            untuk menerapkannya di awal klip.
+          </p>
+          <p class="mt-1 text-[10px] leading-relaxed text-mist/80">
+            Durasi transisi diatur dari panel properti klip.
+          </p>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2">
+          <TransitionPresetCard
+            v-for="preset in TRANSITION_PRESETS"
+            :key="preset.key"
+            :preset="preset"
+            @apply="applyTransition"
+          />
+        </div>
+
+        <p
+          v-if="!selectedClip"
+          class="rounded-chip border border-edge bg-panel px-2 py-1.5 text-[10px] leading-relaxed text-mist"
+        >
+          Pilih klip video terlebih dahulu untuk menerapkan transisi lewat klik.
+        </p>
+      </div>
+
       <div v-else class="space-y-3 p-3">
         <button
           type="button"
@@ -474,98 +566,6 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
           <Plus class="h-3.5 w-3.5" />
           Tambah teks
         </button>
-
-        <div class="rounded-card border border-edge bg-raise/60 p-3">
-          <div class="mb-2 flex items-center gap-1.5">
-            <WandSparkles class="h-3.5 w-3.5 text-brand" />
-            <span class="text-[11px] font-semibold uppercase tracking-wide text-mist">
-              Auto caption
-            </span>
-          </div>
-
-          <label class="mb-2 block">
-            <span class="mb-1 block text-[10px] text-mist">Bahasa transkripsi</span>
-            <select
-              :value="captionLanguage"
-              class="h-8 w-full rounded-chip border border-edge bg-panel px-2 text-xs text-ink outline-none focus:border-brand"
-              @change="emit('update:captionLanguage', $event.target.value)"
-            >
-              <option value="id">Indonesia</option>
-              <option value="en">Inggris</option>
-            </select>
-          </label>
-
-          <label class="mb-2 block">
-            <span class="mb-1 block text-[10px] text-mist">Gaya caption</span>
-            <select
-              :value="captionPreset"
-              class="h-8 w-full rounded-chip border border-edge bg-panel px-2 text-xs text-ink outline-none focus:border-brand"
-              @change="emit('update:captionPreset', $event.target.value)"
-            >
-              <option v-for="preset in TEXT_PRESETS" :key="preset.key" :value="preset.key">
-                {{ preset.label }}
-              </option>
-            </select>
-          </label>
-
-          <button
-            type="button"
-            class="flex h-8 w-full items-center justify-center gap-1.5 rounded-chip bg-brand text-xs font-semibold text-deep transition-colors hover:brightness-110 disabled:opacity-50"
-            :disabled="isAutoCaptioning"
-            @click="emit('auto-caption')"
-          >
-            <LoaderCircle v-if="isAutoCaptioning" class="h-3.5 w-3.5 animate-spin" />
-            <WandSparkles v-else class="h-3.5 w-3.5" />
-            {{ isAutoCaptioning ? 'Mengambil transkripsi...' : 'Auto caption' }}
-          </button>
-
-          <p
-            v-if="captionMessage"
-            class="mt-2 rounded-chip bg-raise px-2 py-1.5 text-[10px] leading-relaxed text-mist"
-          >
-            {{ captionMessage }}
-          </p>
-          <p
-            v-if="captionError"
-            class="mt-2 rounded-chip bg-signal/10 px-2 py-1.5 text-[10px] leading-relaxed text-signal"
-          >
-            {{ captionError }}
-          </p>
-        </div>
-
-        <div v-if="captionDrafts.length" class="rounded-card border border-edge bg-raise/60 p-3">
-          <div class="mb-2 flex items-center justify-between">
-            <span class="text-[11px] font-semibold uppercase tracking-wide text-mist">
-              Pratinjau caption
-            </span>
-            <span class="font-mono text-[10px] text-mist">{{ captionDrafts.length }} baris</span>
-          </div>
-          <div class="max-h-64 space-y-2 overflow-y-auto ws-scroll pr-1">
-            <div
-              v-for="(draft, index) in captionDrafts"
-              :key="`${draft.start}-${index}`"
-              class="rounded-chip border border-edge bg-panel p-2"
-            >
-              <span class="mb-1 block font-mono text-[9px] text-mist">
-                {{ Number(draft.start).toFixed(1) }}–{{ Number(draft.end).toFixed(1) }}s
-              </span>
-              <textarea
-                :value="draft.text"
-                rows="2"
-                class="w-full resize-none rounded-chip border border-edge bg-deep px-2 py-1 text-[11px] text-ink outline-none focus:border-brand"
-                @input="emit('update:captionDraft', { index, text: $event.target.value })"
-              ></textarea>
-            </div>
-          </div>
-          <button
-            type="button"
-            class="mt-2 flex h-8 w-full items-center justify-center gap-1.5 rounded-chip border border-brand/40 bg-brand/15 text-xs font-medium text-brand transition-colors hover:bg-brand/25"
-            @click="emit('apply-captions')"
-          >
-            <Type class="h-3.5 w-3.5" />
-            Terapkan ke timeline
-          </button>
-        </div>
 
         <div class="flex items-center justify-between">
           <span class="text-[11px] font-semibold uppercase tracking-[0.12em] text-mist">
@@ -578,7 +578,7 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
           <Type class="mx-auto mb-2 h-6 w-6 text-mist" />
           <p class="text-sm font-medium text-ink">Belum ada teks</p>
           <p class="mt-1 text-[11px] leading-relaxed text-mist">
-            Tambah teks manual atau buat caption otomatis dari transkripsi lagu.
+            Tambah teks overlay manual, lalu atur gaya dan posisinya di panel properti.
           </p>
         </div>
 
@@ -601,7 +601,7 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
             <div class="min-w-0 flex-1">
               <p class="truncate text-xs font-medium text-ink">{{ clip.text || 'Teks' }}</p>
               <p class="font-mono text-[10px] text-mist">
-                {{ clip.start.toFixed(1) }}–{{ clip.end.toFixed(1) }}s
+                {{ clip.start.toFixed(1) }}â€“{{ clip.end.toFixed(1) }}s
               </p>
             </div>
           </button>

@@ -1,14 +1,23 @@
 import { ref } from 'vue'
 import { clamp } from '../utils/time'
 import { DEFAULT_TEXT_PRESET, textPresetStyle } from '../utils/textOverlay'
+import { normalizeTransition } from '../utils/transitions'
 
 const STORAGE_PREFIX = 'visumatch.editor.v1'
-const STATE_VERSION = 3
+const STATE_VERSION = 4
 const MIN_AUDIO_LENGTH = 0.2
 const MIN_TEXT_LENGTH = 0.2
 const MAX_TEXT_LENGTH = 500
+const DEFAULT_VIDEO_TRACK_ID = 'V2'
 
 const storageKey = (projectId) => `${STORAGE_PREFIX}.${projectId}`
+
+const defaultTracks = () => [
+  { id: 'V1', kind: 'video', name: 'V1', order: 1, hidden: false, locked: false },
+  { id: 'V2', kind: 'video', name: 'V2', order: 2, hidden: false, locked: false },
+  { id: 'T1', kind: 'text', name: 'T1', order: 0, hidden: false, locked: false },
+  { id: 'A1', kind: 'audio', name: 'A1', order: 0, hidden: false, locked: false },
+]
 
 let clipCounter = 0
 const nextClipId = () => {
@@ -32,6 +41,28 @@ const numberOr = (value, fallback) => {
 const textAlignOf = (value) =>
   value === 'left' || value === 'right' ? value : 'center'
 
+const TRACK_KINDS = new Set(['video', 'text', 'audio'])
+
+const sanitizeTrack = (track, index) => {
+  const fallbackId = `V${index + 1}`
+  const id = String(track?.id || fallbackId).slice(0, 10)
+  return {
+    id,
+    kind: TRACK_KINDS.has(track?.kind) ? track.kind : 'video',
+    name: String(track?.name || id).slice(0, 20),
+    order: Number.isFinite(Number(track?.order)) ? Number(track.order) : index + 1,
+    hidden: Boolean(track?.hidden),
+    locked: Boolean(track?.locked),
+  }
+}
+
+const sanitizeClipSettings = (value) => ({
+  x: clamp(numberOr(value?.x, 50), 0, 100),
+  y: clamp(numberOr(value?.y, 50), 0, 100),
+  scale: clamp(numberOr(value?.scale, 1), 0.1, 2),
+  opacity: clamp(numberOr(value?.opacity, 1), 0, 1),
+})
+
 const normalizeVolume = (value) => {
   const raw = Number(value ?? 1)
   if (!Number.isFinite(raw)) return 1
@@ -45,6 +76,9 @@ export function useEditorState() {
   const audioClips = ref([])
   const brollFades = ref({})
   const textClips = ref([])
+  const tracks = ref(defaultTracks())
+  const clipSettings = ref({})
+  const transitions = ref({})
   let currentProjectId = null
   let currentMediaId = null
   let saveTimer = null
@@ -90,8 +124,8 @@ export function useEditorState() {
       sourceOut: round(offsetEnd),
       volume: round(normalizeVolume(clip.volume)),
       muted: Boolean(clip.muted),
-      fadeIn: clamp(Number(clip.fadeIn) || 0, 0, length),
-      fadeOut: clamp(Number(clip.fadeOut) || 0, 0, length),
+      fadeIn: clamp(Number(clip.fadeIn) || 0, 0, Math.min(5, length)),
+      fadeOut: clamp(Number(clip.fadeOut) || 0, 0, Math.min(5, length)),
     }
   }
 
@@ -125,8 +159,8 @@ export function useEditorState() {
         1,
       ),
       align: textAlignOf(clip.align || preset.align),
-      fadeIn: clamp(numberOr(clip.fadeIn, preset.fadeIn), 0, duration),
-      fadeOut: clamp(numberOr(clip.fadeOut, preset.fadeOut), 0, duration),
+      fadeIn: clamp(numberOr(clip.fadeIn, preset.fadeIn), 0, Math.min(5, duration)),
+      fadeOut: clamp(numberOr(clip.fadeOut, preset.fadeOut), 0, Math.min(5, duration)),
     }
   }
 
@@ -196,6 +230,35 @@ export function useEditorState() {
     if (Array.isArray(state.textClips)) {
       textClips.value = state.textClips.map((clip) => sanitizeTextClip(clip))
     }
+    if (Array.isArray(state.tracks) && state.tracks.length > 0) {
+      const sanitized = state.tracks.map((track, index) => sanitizeTrack(track, index))
+      const hasText = sanitized.some((track) => track.kind === 'text')
+      const hasAudio = sanitized.some((track) => track.kind === 'audio')
+      if (!hasText) sanitized.push({ ...defaultTracks()[2] })
+      if (!hasAudio) sanitized.push({ ...defaultTracks()[3] })
+      tracks.value = sanitized
+    } else {
+      tracks.value = defaultTracks()
+    }
+    if (state.clipSettings && typeof state.clipSettings === 'object') {
+      const next = {}
+      Object.entries(state.clipSettings).forEach(([key, value]) => {
+        next[key] = sanitizeClipSettings(value)
+      })
+      clipSettings.value = next
+    } else {
+      clipSettings.value = {}
+    }
+    if (state.transitions && typeof state.transitions === 'object') {
+      const next = {}
+      Object.entries(state.transitions).forEach(([key, value]) => {
+        const normalized = normalizeTransition(value)
+        if (normalized) next[key] = normalized
+      })
+      transitions.value = next
+    } else {
+      transitions.value = {}
+    }
   }
 
   const refreshClipSrc = (arollMedia, src) => {
@@ -220,6 +283,9 @@ export function useEditorState() {
     audioClips: audioClips.value,
     brollFades: brollFades.value,
     textClips: textClips.value,
+    tracks: tracks.value,
+    clipSettings: clipSettings.value,
+    transitions: transitions.value,
   })
 
   const persistLocal = () => {
@@ -240,6 +306,102 @@ export function useEditorState() {
         .saveEditorState(currentProjectId, serialize())
         .catch(() => undefined)
     }, 700)
+  }
+
+  const nextVideoTrackId = () => {
+    let max = 0
+    tracks.value
+      .filter((track) => track.kind === 'video')
+      .forEach((track) => {
+        const match = /^V(\d+)$/.exec(track.id)
+        if (match) max = Math.max(max, Number(match[1]))
+      })
+    return `V${max + 1}`
+  }
+
+  const addTrack = (api) => {
+    const videoTracks = tracks.value.filter((track) => track.kind === 'video')
+    const maxOrder = videoTracks.reduce((acc, track) => Math.max(acc, track.order), 0)
+    const id = nextVideoTrackId()
+    const track = {
+      id,
+      kind: 'video',
+      name: id,
+      order: maxOrder + 1,
+      hidden: false,
+      locked: false,
+    }
+    tracks.value = [...tracks.value, track]
+    schedulePersist(api)
+    return track
+  }
+
+  const updateTrack = (id, patch, api) => {
+    if (!id) return
+    tracks.value = tracks.value.map((track) =>
+      track.id === id ? sanitizeTrack({ ...track, ...patch }, 0) : track,
+    )
+    schedulePersist(api)
+  }
+
+  const removeTrack = (id, api) => {
+    const track = tracks.value.find((item) => item.id === id)
+    if (!track) return { ok: false, reason: 'not_found' }
+    const sameKind = tracks.value.filter((item) => item.kind === track.kind)
+    if (sameKind.length <= 1) return { ok: false, reason: 'last_track' }
+
+    tracks.value = tracks.value.filter((item) => item.id !== id)
+    if (track.kind === 'text') {
+      textClips.value = []
+    } else if (track.kind === 'audio') {
+      audioClips.value = []
+    }
+    schedulePersist(api)
+    return { ok: true, kind: track.kind }
+  }
+
+  const ensureVideoTracks = (trackLayers, api) => {
+    const ids = (trackLayers || [])
+      .map((value) => String(value || DEFAULT_VIDEO_TRACK_ID))
+      .filter(Boolean)
+    const existing = new Set(
+      tracks.value.filter((track) => track.kind === 'video').map((track) => track.id),
+    )
+    const missing = Array.from(new Set(ids)).filter((id) => !existing.has(id))
+    if (missing.length === 0) return
+
+    let maxOrder = tracks.value
+      .filter((track) => track.kind === 'video')
+      .reduce((acc, track) => Math.max(acc, track.order), 0)
+    const added = missing.map((id) => {
+      maxOrder += 1
+      return { id, kind: 'video', name: id, order: maxOrder, hidden: false, locked: false }
+    })
+    tracks.value = [...tracks.value, ...added]
+    schedulePersist(api)
+  }
+
+  const getClipSettings = (edlId) =>
+    clipSettings.value[edlId] || sanitizeClipSettings(null)
+
+  const setClipSettings = (edlId, patch, api) => {
+    if (edlId == null) return
+    clipSettings.value = {
+      ...clipSettings.value,
+      [edlId]: sanitizeClipSettings({ ...getClipSettings(edlId), ...patch }),
+    }
+    schedulePersist(api)
+  }
+
+  const copyClipSettings = (fromId, toId, api) => {
+    if (fromId == null || toId == null) return
+    const source = clipSettings.value[fromId]
+    if (!source) return
+    clipSettings.value = {
+      ...clipSettings.value,
+      [toId]: sanitizeClipSettings(source),
+    }
+    schedulePersist(api)
   }
 
   const load = async (projectId, arollMedia, api, src) => {
@@ -335,6 +497,58 @@ export function useEditorState() {
     return right
   }
 
+  const trimAudioClipFront = (id, at, api) => {
+    const clip = audioClips.value.find((item) => item.id === id)
+    if (!clip) return null
+    const end = clip.start + clipLength(clip)
+    const time = round(at)
+    if (time <= clip.start + MIN_AUDIO_LENGTH || time >= end - MIN_AUDIO_LENGTH) {
+      return null
+    }
+    let updated = null
+    audioClips.value = audioClips.value.map((item) => {
+      if (item.id !== id) return item
+      const offsetStart = round(item.offsetStart + (time - item.start))
+      updated = sanitizeClip(
+        {
+          ...item,
+          start: time,
+          offsetStart,
+          fadeIn: 0,
+        },
+        item.name,
+      )
+      return updated
+    })
+    schedulePersist(api)
+    return updated
+  }
+
+  const trimAudioClipBack = (id, at, api) => {
+    const clip = audioClips.value.find((item) => item.id === id)
+    if (!clip) return null
+    const end = clip.start + clipLength(clip)
+    const time = round(at)
+    if (time <= clip.start + MIN_AUDIO_LENGTH || time >= end - MIN_AUDIO_LENGTH) {
+      return null
+    }
+    let updated = null
+    audioClips.value = audioClips.value.map((item) => {
+      if (item.id !== id) return item
+      updated = sanitizeClip(
+        {
+          ...item,
+          offsetEnd: round(item.offsetStart + (time - item.start)),
+          fadeOut: 0,
+        },
+        item.name,
+      )
+      return updated
+    })
+    schedulePersist(api)
+    return updated
+  }
+
   const deleteAudioClip = (id, api) => {
     audioClips.value = audioClips.value.filter((clip) => clip.id !== id)
     schedulePersist(api)
@@ -345,16 +559,6 @@ export function useEditorState() {
     textClips.value = [...textClips.value, next].sort((a, b) => a.start - b.start)
     schedulePersist(api)
     return next
-  }
-
-  const addTextClips = (clips, api) => {
-    if (!Array.isArray(clips) || clips.length === 0) return []
-    const created = clips.map((clip) => sanitizeTextClip(clip))
-    textClips.value = [...textClips.value, ...created].sort(
-      (a, b) => a.start - b.start,
-    )
-    schedulePersist(api)
-    return created
   }
 
   const updateTextClip = (id, patch, api) => {
@@ -401,6 +605,49 @@ export function useEditorState() {
     return right
   }
 
+  const trimTextClipFront = (id, at, api) => {
+    const clip = textClips.value.find((item) => item.id === id)
+    if (!clip) return null
+    const time = round(at)
+    if (time <= clip.start + MIN_TEXT_LENGTH || time >= clip.end - MIN_TEXT_LENGTH) {
+      return null
+    }
+    let updated = null
+    textClips.value = textClips.value.map((item) => {
+      if (item.id !== id) return item
+      updated = sanitizeTextClip({
+        ...item,
+        start: time,
+        duration: round(item.end - time),
+        fadeIn: 0,
+      })
+      return updated
+    })
+    schedulePersist(api)
+    return updated
+  }
+
+  const trimTextClipBack = (id, at, api) => {
+    const clip = textClips.value.find((item) => item.id === id)
+    if (!clip) return null
+    const time = round(at)
+    if (time <= clip.start + MIN_TEXT_LENGTH || time >= clip.end - MIN_TEXT_LENGTH) {
+      return null
+    }
+    let updated = null
+    textClips.value = textClips.value.map((item) => {
+      if (item.id !== id) return item
+      updated = sanitizeTextClip({
+        ...item,
+        duration: round(time - item.start),
+        fadeOut: 0,
+      })
+      return updated
+    })
+    schedulePersist(api)
+    return updated
+  }
+
   const deleteTextClip = (id, api) => {
     textClips.value = textClips.value.filter((clip) => clip.id !== id)
     schedulePersist(api)
@@ -418,7 +665,7 @@ export function useEditorState() {
       ...brollFades.value,
       [edlId]: {
         ...current,
-        [key]: Math.max(0, Number(value) || 0),
+        [key]: clamp(Number(value) || 0, 0, 5),
       },
     }
     brollFades.value = next
@@ -427,6 +674,32 @@ export function useEditorState() {
 
   const getBrollFade = (edlId) =>
     brollFades.value[edlId] || { fadeIn: 0, fadeOut: 0 }
+
+  const getTransition = (edlId) =>
+    edlId != null ? transitions.value[String(edlId)] || null : null
+
+  const setTransition = (edlId, patch, api) => {
+    if (edlId == null) return null
+    const key = String(edlId)
+    const normalized = normalizeTransition({
+      ...(transitions.value[key] || {}),
+      ...(patch || {}),
+    })
+    if (!normalized) return null
+    transitions.value = { ...transitions.value, [key]: normalized }
+    schedulePersist(api)
+    return normalized
+  }
+
+  const removeTransition = (edlId, api) => {
+    if (edlId == null) return
+    const key = String(edlId)
+    if (!transitions.value[key]) return
+    const next = { ...transitions.value }
+    delete next[key]
+    transitions.value = next
+    schedulePersist(api)
+  }
 
   const audioClipAt = (time) =>
     audioClips.value.find(
@@ -440,28 +713,47 @@ export function useEditorState() {
     }
     persistLocal()
     if (currentProjectId && api?.saveEditorState) {
-      api.saveEditorState(currentProjectId, serialize()).catch(() => undefined)
+      return api
+        .saveEditorState(currentProjectId, serialize())
+        .catch(() => undefined)
     }
+    return Promise.resolve()
   }
 
   return {
     audioClips,
     brollFades,
     textClips,
+    tracks,
+    clipSettings,
+    addTrack,
+    updateTrack,
+    removeTrack,
+    ensureVideoTracks,
+    getClipSettings,
+    setClipSettings,
+    copyClipSettings,
     initFromMedia,
     syncMedia,
     load,
     updateAudioClip,
     splitAudioClip,
+    trimAudioClipFront,
+    trimAudioClipBack,
     deleteAudioClip,
     addTextClip,
-    addTextClips,
     updateTextClip,
     splitTextClip,
+    trimTextClipFront,
+    trimTextClipBack,
     deleteTextClip,
     textClipAt,
     setBrollFade,
     getBrollFade,
+    transitions,
+    getTransition,
+    setTransition,
+    removeTransition,
     audioClipAt,
     flush,
     serialize,

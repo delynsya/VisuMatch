@@ -33,7 +33,11 @@ model Users {
   is_active          Boolean          @default(true)
   deleted_at         DateTime?        @db.DateTime(0)
   auto_renew         Boolean          @default(false)
+  trial_used         Boolean          @default(false)
   trial_used_at      DateTime?        @db.DateTime(0)
+  trial_started_at   DateTime?        @db.DateTime(0)
+  trial_ends_at      DateTime?        @db.DateTime(0)
+  ever_purchased     Boolean          @default(false)
   premium_expiry_notified_at DateTime? @db.DateTime(0)
   email_verified_at  DateTime?        @db.DateTime(0)
   created_at         DateTime         @default(now())
@@ -123,6 +127,8 @@ model External_BRoll {
   mood          String?        @db.VarChar(100)
   thumbnail_url String?        @db.VarChar(500)
   duration      Float?
+  external_id   String?        @db.VarChar(100)
+  tags          String?        @db.Text
 
   timelines    Timeline_EDL[]
 

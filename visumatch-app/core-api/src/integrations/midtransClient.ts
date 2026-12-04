@@ -17,7 +17,6 @@ export interface SnapTransactionParams {
 export interface SnapTransactionResult {
   token: string;
   redirectUrl: string | null;
-  mock: boolean;
 }
 
 export interface MidtransStatusResult {
@@ -30,12 +29,26 @@ export interface MidtransStatusResult {
 }
 
 export function midtransServerKey(): string {
-  if (config.midtransServerKey) return config.midtransServerKey;
-  return config.midtransMock ? 'SB-Mid-server-mock' : '';
+  return config.midtransServerKey || '';
 }
 
 export function isMidtransConfigured(): boolean {
-  return config.midtransMock || Boolean(config.midtransServerKey && config.midtransClientKey);
+  return Boolean(config.midtransServerKey && config.midtransClientKey);
+}
+
+/**
+ * Safe diagnostic summary. Never includes the full server key.
+ */
+export function midtransConfigSummary() {
+  const key = midtransServerKey();
+  return {
+    serverKeyPrefix: key.slice(0, 8),
+    serverKeyLength: key.length,
+    isProduction: config.midtransMode === 'production',
+    snapBase: config.midtransSnapBase,
+    apiBase: config.midtransApiBase,
+    looksLikeClientKey: /client/i.test(key.slice(0, 24)),
+  };
 }
 
 export function computeSignature(
@@ -75,19 +88,19 @@ function basicAuthHeader(): string {
 export async function createSnapTransaction(
   params: SnapTransactionParams,
 ): Promise<SnapTransactionResult> {
-  if (config.midtransMock) {
-    return {
-      token: `mock-${params.orderId}`,
-      redirectUrl: null,
-      mock: true,
-    };
-  }
-
   if (!isMidtransConfigured()) {
     throw new AppError(
       503,
       'PAYMENT_NOT_CONFIGURED',
-      'Pembayaran belum dikonfigurasi. Set MIDTRANS_SERVER_KEY dan MIDTRANS_CLIENT_KEY, atau aktifkan MIDTRANS_MOCK untuk pengembangan.',
+      'Pembayaran belum dikonfigurasi. Set MIDTRANS_SERVER_KEY dan MIDTRANS_CLIENT_KEY di core-api/.env, lalu restart server.',
+    );
+  }
+
+  if (/client/i.test(midtransServerKey().slice(0, 24))) {
+    throw new AppError(
+      503,
+      'PAYMENT_CONFIG_INVALID',
+      'MIDTRANS_SERVER_KEY berisi Client Key. Gunakan Server Key sandbox dari dashboard Midtrans (bukan Client Key).',
     );
   }
 
@@ -134,20 +147,85 @@ export async function createSnapTransaction(
     return {
       token,
       redirectUrl: response.data?.redirect_url || null,
-      mock: false,
     };
   } catch (err: any) {
+    const status = err?.response?.status;
     const detail =
       err?.response?.data?.error_messages?.join?.(', ') ||
       err?.response?.data?.status_message ||
       err?.message ||
       'Unknown error';
+
+    if (status === 401 || status === 403) {
+      throw new AppError(
+        502,
+        'PAYMENT_GATEWAY_UNAUTHORIZED',
+        'Midtrans menolak kredensial (401/403). Pastikan MIDTRANS_SERVER_KEY berisi Server Key sandbox yang benar (bukan Client Key), tanpa spasi/kutip/newline, lalu restart core-api agar .env dimuat ulang.',
+      );
+    }
+
     throw new AppError(502, 'PAYMENT_GATEWAY_ERROR', `Gagal membuat transaksi Midtrans: ${detail}`);
   }
 }
 
+export interface MidtransCancelResult {
+  ok: boolean;
+  transactionStatus: string | null;
+  message?: string;
+}
+
+export async function cancelMidtransTransaction(orderId: string): Promise<MidtransCancelResult> {
+  if (!isMidtransConfigured()) {
+    return { ok: false, transactionStatus: null, message: 'Pembayaran belum dikonfigurasi.' };
+  }
+
+  try {
+    const response = await axios.post(
+      `${config.midtransApiBase}/v2/${encodeURIComponent(orderId)}/cancel`,
+      {},
+      {
+        headers: {
+          Authorization: basicAuthHeader(),
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        timeout: 15000,
+      },
+    );
+
+    const transactionStatus = String(
+      response.data?.transaction_status || response.data?.status_code || '',
+    ).toLowerCase();
+    return { ok: true, transactionStatus: transactionStatus || 'cancel' };
+  } catch (err: any) {
+    const status = err?.response?.status;
+    const detail =
+      err?.response?.data?.status_message ||
+      err?.response?.data?.error_messages?.join?.(', ') ||
+      err?.message ||
+      'Unknown error';
+
+    // 404 = transaction unknown; 412 = status no longer cancellable. Both mean
+    // there is nothing left to cancel.
+    if (status === 404 || status === 412) {
+      return { ok: false, transactionStatus: null, message: detail };
+    }
+
+    if (status === 401 || status === 403) {
+      return {
+        ok: false,
+        transactionStatus: null,
+        message:
+          'Midtrans menolak permintaan pembatalan (401/403). Pastikan izin Cancel aktif untuk Server Key dan kredensial sudah benar.',
+      };
+    }
+
+    return { ok: false, transactionStatus: null, message: detail };
+  }
+}
+
 export async function getMidtransStatus(orderId: string): Promise<MidtransStatusResult | null> {
-  if (config.midtransMock) return null;
+  if (!isMidtransConfigured()) return null;
 
   try {
     const response = await axios.get(`${config.midtransApiBase}/v2/${encodeURIComponent(orderId)}/status`, {

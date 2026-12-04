@@ -57,8 +57,10 @@ interface TextClipState {
   end?: number;
   x?: number;
   y?: number;
+  font?: string;
   fontSize?: number;
   color?: string;
+  align?: string;
   bold?: boolean;
   background?: boolean;
   backgroundColor?: string;
@@ -67,10 +69,34 @@ interface TextClipState {
   fadeOut?: number;
 }
 
+interface ClipSettingsState {
+  x?: number;
+  y?: number;
+  scale?: number;
+  opacity?: number;
+}
+
+interface TrackState {
+  id?: string;
+  kind?: string;
+  name?: string;
+  order?: number;
+  hidden?: boolean;
+  locked?: boolean;
+}
+
+interface TransitionState {
+  type?: string;
+  duration?: number;
+}
+
 interface EditorState {
   audioClips?: AudioClipState[];
   textClips?: TextClipState[];
   brollFades?: Record<string, { fadeIn?: number; fadeOut?: number }>;
+  tracks?: TrackState[];
+  clipSettings?: Record<string, ClipSettingsState>;
+  transitions?: Record<string, TransitionState>;
 }
 
 interface TimelineClip {
@@ -105,6 +131,7 @@ interface VideoSegment {
   fadeIn: number;
   fadeOut: number;
   sourcePath?: string;
+  transitionOut?: { type: string; duration: number };
 }
 
 interface AudioPlan {
@@ -118,9 +145,30 @@ interface AudioPlan {
   fadeOut: number;
 }
 
+interface OverlaySegment {
+  clip: TimelineClip;
+  start: number;
+  end: number;
+  sourcePath: string;
+  fadeIn: number;
+  fadeOut: number;
+  x: number;
+  y: number;
+  scale: number;
+  opacity: number;
+  transitionOut?: { type: string; duration: number };
+}
+
+interface OverlayTrack {
+  id: string;
+  order: number;
+  segments: OverlaySegment[];
+}
+
 interface ExportPlan {
   totalDuration: number;
-  segments: VideoSegment[];
+  baseSegments: VideoSegment[];
+  overlayTracks: OverlayTrack[];
   audioPlans: AudioPlan[];
   primaryMedia: MediaRow | null;
   primaryMediaHasVideo: boolean;
@@ -157,6 +205,21 @@ export function sanitizeExportFileName(name: string | null | undefined, fallback
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
+}
+
+const XFADE_TRANSITIONS: Record<string, string> = {
+  fade: 'fade',
+  dissolve: 'dissolve',
+  'slide-left': 'slideleft',
+  'slide-right': 'slideright',
+  zoom: 'zoomin',
+  wipe: 'wipeleft',
+  blur: 'hblur',
+};
+
+function xfadeName(type: string | undefined): string | null {
+  if (!type) return null;
+  return XFADE_TRANSITIONS[type] || null;
 }
 
 function finiteNumber(value: unknown, fallback = 0): number {
@@ -256,7 +319,14 @@ export function buildAssContent(params: AssBuildParams): string {
       ? `\\bord${padding}\\3c${hexToAssColor(clip.backgroundColor, '#000000')}\\3a${assAlpha(finiteNumber(clip.backgroundOpacity, 0.65))}`
       : '\\bord0\\3a&HFF&';
 
-    const textTag = `{\\an5\\pos(${x},${y})\\fs${fontSize}\\c${color}\\b${bold}\\shad0${backgroundTag}${fadeTag}}`;
+    const alignTag =
+      clip.align === 'left' ? '\\an4' : clip.align === 'right' ? '\\an6' : '\\an5';
+    const fontName = String(clip.font || '')
+      .split(',')[0]
+      .replace(/["']/g, '')
+      .trim();
+    const fontTag = fontName ? `\\fn${fontName}` : '';
+    const textTag = `{${alignTag}\\pos(${x},${y})\\fs${fontSize}${fontTag}\\c${color}\\b${bold}\\shad0${backgroundTag}${fadeTag}}`;
     lines.push(`Dialogue: 0,${assTime(start)},${assTime(end)},Default,,0,0,0,,${textTag}${escapeAssText(text)}`);
   }
 
@@ -452,18 +522,17 @@ async function buildExportPlan(
     }
   }
 
-  const brollClips = (timelineClips || [])
+  const allClips = (timelineClips || [])
     .filter((clip) => Boolean(clip.b_roll || clip.asset))
     .map((clip) => ({
       ...clip,
       start: Math.max(0, finiteNumber(clip.start_pos, 0)),
       end: Math.max(0, finiteNumber(clip.end_pos, 0)),
     }))
-    .filter((clip) => clip.end - clip.start >= MIN_SEGMENT_SECONDS)
-    .sort((a, b) => a.start - b.start);
+    .filter((clip) => clip.end - clip.start >= MIN_SEGMENT_SECONDS);
 
   const arollDuration = Math.max(0, finiteNumber(primaryMedia?.duration, 0));
-  const maxClipEnd = brollClips.reduce((acc, clip) => Math.max(acc, clip.end), 0);
+  const maxClipEnd = allClips.reduce((acc, clip) => Math.max(acc, clip.end), 0);
   const textClips = state.textClips || [];
   const audioClips = state.audioClips || [];
   const maxTextEnd = textClips.reduce(
@@ -487,29 +556,73 @@ async function buildExportPlan(
     );
   }
 
-  for (let index = 1; index < brollClips.length; index += 1) {
-    if (brollClips[index].start < brollClips[index - 1].end - 0.01) {
-      throw new ExportUserError('TIMELINE_OVERLAP', 'Ada klip B-Roll yang saling tumpang tindih. Rapikan posisi klip terlebih dahulu.');
+  const trackMeta = new Map<string, { id: string; order: number; hidden: boolean }>();
+  (state.tracks || []).forEach((track, index) => {
+    if (!track || (track.kind && track.kind !== 'video')) return;
+    const id = String(track.id || `V${index + 1}`);
+    trackMeta.set(id, {
+      id,
+      order: finiteNumber(track.order, index + 1),
+      hidden: Boolean(track.hidden),
+    });
+  });
+  for (const clip of allClips) {
+    const id = String(clip.track_layer || 'V2');
+    if (!trackMeta.has(id)) {
+      trackMeta.set(id, { id, order: trackMeta.size + 1, hidden: false });
     }
   }
 
-  const segments: VideoSegment[] = [];
+  const videoTrackIds = Array.from(trackMeta.values())
+    .filter((track) => !track.hidden)
+    .sort((a, b) => a.order - b.order)
+    .map((track) => track.id);
+  const bottomTrackId = videoTrackIds[0] || null;
+
+  const clipsByTrack = new Map<string, typeof allClips>();
+  for (const clip of allClips) {
+    const id = String(clip.track_layer || 'V2');
+    const list = clipsByTrack.get(id) || [];
+    list.push(clip);
+    clipsByTrack.set(id, list);
+  }
+  for (const list of clipsByTrack.values()) {
+    list.sort((a, b) => a.start - b.start);
+    for (let index = 1; index < list.length; index += 1) {
+      if (list[index].start < list[index - 1].end - 0.01) {
+        throw new ExportUserError(
+          'TIMELINE_OVERLAP',
+          `Ada klip yang saling tumpang tindih di track ${list[index].track_layer || 'V2'}. Rapikan posisi klip terlebih dahulu.`,
+        );
+      }
+    }
+  }
+
+  const clipFade = (clip: TimelineClip, length: number) => {
+    const fades = state.brollFades?.[String(clip.edl_id)] || {};
+    const fadeIn = clamp(finiteNumber(fades.fadeIn, 0), 0, length);
+    const fadeOut = clamp(finiteNumber(fades.fadeOut, 0), 0, Math.max(0, length - fadeIn));
+    return { fadeIn, fadeOut };
+  };
+
+  const baseSegments: VideoSegment[] = [];
+  const bottomClips = bottomTrackId ? clipsByTrack.get(bottomTrackId) || [] : [];
   let cursor = 0;
-  for (const clip of brollClips) {
+  let sourceIndex = 0;
+  for (const clip of bottomClips) {
     const start = Math.max(0, clip.start);
     const end = Math.min(totalDuration, clip.end);
     if (end - start < MIN_SEGMENT_SECONDS) continue;
 
     if (start > cursor + 0.001) {
-      addGapSegments(segments, cursor, start, arollDuration, primaryMediaPath, primaryMediaHasVideo);
+      addGapSegments(baseSegments, cursor, start, arollDuration, primaryMediaPath, primaryMediaHasVideo);
     }
 
-    const sourcePath = await resolveBrollSource(clip, segments.length, tempDir, logger);
-    const fades = state.brollFades?.[String(clip.edl_id)] || {};
+    const sourcePath = await resolveBrollSource(clip, sourceIndex, tempDir, logger);
+    sourceIndex += 1;
     const length = end - start;
-    const fadeIn = clamp(finiteNumber(fades.fadeIn, 0), 0, length);
-    const fadeOut = clamp(finiteNumber(fades.fadeOut, 0), 0, Math.max(0, length - fadeIn));
-    segments.push({
+    const { fadeIn, fadeOut } = clipFade(clip, length);
+    baseSegments.push({
       kind: 'broll',
       start,
       end,
@@ -521,14 +634,99 @@ async function buildExportPlan(
     cursor = end;
   }
 
-  if (segments.length === 0) {
-    addGapSegments(segments, 0, totalDuration, arollDuration, primaryMediaPath, primaryMediaHasVideo);
+  if (baseSegments.length === 0) {
+    addGapSegments(baseSegments, 0, totalDuration, arollDuration, primaryMediaPath, primaryMediaHasVideo);
   } else if (cursor < totalDuration - 0.001) {
-    addGapSegments(segments, cursor, totalDuration, arollDuration, primaryMediaPath, primaryMediaHasVideo);
+    addGapSegments(baseSegments, cursor, totalDuration, arollDuration, primaryMediaPath, primaryMediaHasVideo);
   }
 
-  if (segments.length === 0) {
+  if (baseSegments.length === 0) {
     throw new ExportUserError('EMPTY_TIMELINE', 'Tidak ada segmen video yang bisa dirender.');
+  }
+
+  for (let index = 0; index < baseSegments.length - 1; index += 1) {
+    const previous = baseSegments[index];
+    const current = baseSegments[index + 1];
+    if (
+      previous.kind !== 'broll' ||
+      current.kind !== 'broll' ||
+      !previous.clip ||
+      !current.clip
+    ) {
+      continue;
+    }
+    if (Math.abs(previous.end - current.start) > 0.02) continue;
+    const transition = state.transitions?.[String(current.clip.edl_id)];
+    const name = xfadeName(transition?.type);
+    if (!name) continue;
+    const requested = finiteNumber(transition?.duration, 0);
+    const maxDuration = Math.min(
+      2,
+      (previous.end - previous.start) / 2,
+      (current.end - current.start) / 2,
+    );
+    if (maxDuration < 0.2 || requested <= 0) continue;
+    previous.transitionOut = {
+      type: name,
+      duration: Math.round(clamp(requested, 0.2, maxDuration) * 1000) / 1000,
+    };
+  }
+
+  const overlayTracks: OverlayTrack[] = [];
+  for (const trackId of videoTrackIds) {
+    if (trackId === bottomTrackId) continue;
+    const clips = clipsByTrack.get(trackId) || [];
+    const segments: OverlaySegment[] = [];
+    for (const clip of clips) {
+      const start = Math.max(0, clip.start);
+      const end = Math.min(totalDuration, clip.end);
+      if (end - start < MIN_SEGMENT_SECONDS) continue;
+
+      const sourcePath = await resolveBrollSource(clip, sourceIndex, tempDir, logger);
+      sourceIndex += 1;
+      const length = end - start;
+      const { fadeIn, fadeOut } = clipFade(clip, length);
+      const settings = state.clipSettings?.[String(clip.edl_id)] || {};
+      segments.push({
+        clip,
+        start,
+        end,
+        sourcePath,
+        fadeIn,
+        fadeOut,
+        x: clamp(finiteNumber(settings.x, 50), 0, 100),
+        y: clamp(finiteNumber(settings.y, 50), 0, 100),
+        scale: clamp(finiteNumber(settings.scale, 1), 0.1, 2),
+        opacity: clamp(finiteNumber(settings.opacity, 1), 0, 1),
+      });
+    }
+    for (let index = 0; index < segments.length - 1; index += 1) {
+      const previous = segments[index];
+      const current = segments[index + 1];
+      if (Math.abs(previous.end - current.start) > 0.02) continue;
+      const transition = state.transitions?.[String(current.clip.edl_id)];
+      const name = xfadeName(transition?.type);
+      if (!name) continue;
+      const requested = finiteNumber(transition?.duration, 0);
+      const maxDuration = Math.min(
+        2,
+        (previous.end - previous.start) / 2,
+        (current.end - current.start) / 2,
+      );
+      if (maxDuration < 0.2 || requested <= 0) continue;
+      previous.transitionOut = {
+        type: name,
+        duration: Math.round(clamp(requested, 0.2, maxDuration) * 1000) / 1000,
+      };
+    }
+
+    if (segments.length > 0) {
+      overlayTracks.push({
+        id: trackId,
+        order: trackMeta.get(trackId)?.order ?? 0,
+        segments,
+      });
+    }
   }
 
   const mediaById = new Map<number, MediaRow>();
@@ -582,7 +780,8 @@ async function buildExportPlan(
 
   return {
     totalDuration,
-    segments,
+    baseSegments,
+    overlayTracks,
     audioPlans,
     primaryMedia,
     primaryMediaHasVideo,
@@ -605,20 +804,22 @@ function buildVideoFilters(
   const videoLabels: string[] = [];
   const scaleChain = `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},fps=30,format=yuv420p,setsar=1`;
 
-  plan.segments.forEach((segment, index) => {
+  plan.baseSegments.forEach((segment, index) => {
     const length = Math.max(MIN_SEGMENT_SECONDS, segment.end - segment.start);
+    const renderLength =
+      length + (segment.transitionOut?.duration || 0);
     const label = `[v${index}]`;
 
     if (segment.kind === 'broll' && segment.sourcePath) {
       const inputIndex = inputState.count;
       inputState.count += 1;
       inputState.args.push('-stream_loop', '-1', '-i', segment.sourcePath);
-      let chain = `[${inputIndex}:v]trim=duration=${length.toFixed(3)},setpts=PTS-STARTPTS,${scaleChain}`;
+      let chain = `[${inputIndex}:v]trim=duration=${renderLength.toFixed(3)},setpts=PTS-STARTPTS,${scaleChain}`;
       if (segment.fadeIn > 0) {
         chain += `,fade=t=in:st=0:d=${segment.fadeIn.toFixed(3)}`;
       }
       if (segment.fadeOut > 0) {
-        chain += `,fade=t=out:st=${Math.max(0, length - segment.fadeOut).toFixed(3)}:d=${segment.fadeOut.toFixed(3)}`;
+        chain += `,fade=t=out:st=${Math.max(0, renderLength - segment.fadeOut).toFixed(3)}:d=${segment.fadeOut.toFixed(3)}`;
       }
       filters.push(`${chain}${label}`);
     } else if (segment.kind === 'aroll' && segment.sourcePath) {
@@ -645,6 +846,119 @@ function buildVideoFilters(
   });
 
   return { filters, videoLabels };
+}
+
+function buildOverlayFilters(
+  plan: ExportPlan,
+  width: number,
+  height: number,
+  inputState: InputState,
+  baseLabel: string,
+  filters: string[],
+): string {
+  let current = baseLabel;
+  let overlayIndex = 0;
+
+  for (const track of plan.overlayTracks) {
+    const segments = track.segments;
+    let index = 0;
+    while (index < segments.length) {
+      const runStartIndex = index;
+      let runEndIndex = index;
+      while (
+        runEndIndex < segments.length - 1 &&
+        segments[runEndIndex].transitionOut &&
+        Math.abs(segments[runEndIndex].end - segments[runEndIndex + 1].start) <= 0.02
+      ) {
+        runEndIndex += 1;
+      }
+
+      const runStart = segments[runStartIndex].start;
+      const runEnd = segments[runEndIndex].end;
+      let chainLabel: string | null = null;
+
+      for (let segmentIndex = runStartIndex; segmentIndex <= runEndIndex; segmentIndex += 1) {
+        const segment = segments[segmentIndex];
+        const length = Math.max(MIN_SEGMENT_SECONDS, segment.end - segment.start);
+        const renderLength = length + (segment.transitionOut?.duration || 0);
+        const inputIndex = inputState.count;
+        inputState.count += 1;
+        inputState.args.push('-stream_loop', '-1', '-i', segment.sourcePath);
+
+        const scaleW = `trunc(iw*${segment.scale.toFixed(3)}/2)*2`;
+        const scaleH = `trunc(ih*${segment.scale.toFixed(3)}/2)*2`;
+        let chain =
+          `[${inputIndex}:v]trim=duration=${renderLength.toFixed(3)},setpts=PTS-STARTPTS,fps=30,` +
+          `scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
+          `format=rgba,` +
+          `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0.0,` +
+          `scale=w=${scaleW}:h=${scaleH},` +
+          `colorchannelmixer=aa=${segment.opacity.toFixed(3)}`;
+
+        if (segment.fadeIn > 0) {
+          chain += `,fade=t=in:st=0:d=${segment.fadeIn.toFixed(3)}:alpha=1`;
+        }
+        if (segment.fadeOut > 0) {
+          chain += `,fade=t=out:st=${Math.max(0, renderLength - segment.fadeOut).toFixed(3)}:d=${segment.fadeOut.toFixed(3)}:alpha=1`;
+        }
+
+        const label = `[ov${overlayIndex}]`;
+        overlayIndex += 1;
+        filters.push(`${chain}${label}`);
+
+        if (!chainLabel) {
+          chainLabel = label;
+          continue;
+        }
+
+        const previous = segments[segmentIndex - 1];
+        const transition = previous.transitionOut;
+        if (transition) {
+          const offset = previous.end - runStart;
+          const outputLabel = `[ovx${overlayIndex}]`;
+          overlayIndex += 1;
+          filters.push(
+            `${chainLabel}${label}xfade=` +
+              `transition=${transition.type}:` +
+              `duration=${transition.duration.toFixed(3)}:` +
+              `offset=${offset.toFixed(3)}${outputLabel}`,
+          );
+          chainLabel = outputLabel;
+        } else {
+          const outputLabel = `[ovc${overlayIndex}]`;
+          overlayIndex += 1;
+          filters.push(
+            `${chainLabel}${label}concat=n=2:v=1:a=0${outputLabel}`,
+          );
+          chainLabel = outputLabel;
+        }
+      }
+
+      if (chainLabel) {
+        const shiftedLabel = `[ovs${overlayIndex}]`;
+        overlayIndex += 1;
+        filters.push(
+          `${chainLabel}setpts=PTS+${runStart.toFixed(3)}/TB${shiftedLabel}`,
+        );
+
+        const anchor = segments[runStartIndex];
+        const next = `[vbase${overlayIndex}]`;
+        overlayIndex += 1;
+        filters.push(
+          `${current}${shiftedLabel}overlay=` +
+            `x='(main_w*${anchor.x.toFixed(3)}/100)-(overlay_w/2)':` +
+            `y='(main_h*${anchor.y.toFixed(3)}/100)-(overlay_h/2)':` +
+            `enable='between(t,${runStart.toFixed(3)},${runEnd.toFixed(3)})':` +
+            `eof_action=pass:repeatlast=0:format=auto${next}`,
+        );
+        current = next;
+      }
+
+      index = runEndIndex + 1;
+    }
+  }
+
+  return current;
 }
 
 function buildAudioFilters(
@@ -720,19 +1034,43 @@ function buildFilterGraph(
 ): { inputArgs: string[]; filterGraph: string } {
   const inputState: InputState = { args: [], count: 0 };
   const { filters: videoFilters, videoLabels } = buildVideoFilters(plan, width, height, inputState);
-  const { filters: audioFilters, audioLabel } = buildAudioFilters(plan, inputState);
+  const filters = [...videoFilters];
 
-  const filters = [...videoFilters, ...audioFilters];
-
-  let videoOutputLabel: string;
-  if (videoLabels.length === 1) {
-    videoOutputLabel = videoLabels[0];
-  } else {
-    filters.push(
-      `${videoLabels.join('')}concat=n=${videoLabels.length}:v=1:a=0[vcat]`,
-    );
-    videoOutputLabel = '[vcat]';
+  let videoOutputLabel = videoLabels[0];
+  for (let index = 1; index < videoLabels.length; index += 1) {
+    const previous = plan.baseSegments[index - 1];
+    const transition = previous?.transitionOut;
+    const nextLabel = videoLabels[index];
+    if (transition) {
+      const outputLabel = `[vx${index}]`;
+      filters.push(
+        `${videoOutputLabel}${nextLabel}xfade=` +
+          `transition=${transition.type}:` +
+          `duration=${transition.duration.toFixed(3)}:` +
+          `offset=${previous.end.toFixed(3)}${outputLabel}`,
+      );
+      videoOutputLabel = outputLabel;
+    } else {
+      const outputLabel = `[vc${index}]`;
+      filters.push(
+        `${videoOutputLabel}${nextLabel}concat=n=2:v=1:a=0${outputLabel}`,
+      );
+      videoOutputLabel = outputLabel;
+    }
   }
+
+  videoOutputLabel = buildOverlayFilters(
+    plan,
+    width,
+    height,
+    inputState,
+    videoOutputLabel,
+    filters,
+  );
+
+  const { filters: audioFilters, audioLabel } = buildAudioFilters(plan, inputState);
+  void audioLabel;
+  filters.push(...audioFilters);
 
   if (assFileName) {
     filters.push(`${videoOutputLabel}ass=${assFileName}[vout]`);
@@ -924,7 +1262,12 @@ async function renderExportJob(jobId: number, logger: FastifyBaseLogger): Promis
         width,
         height,
         duration: plan.totalDuration,
-        segments: plan.segments.length,
+        segments: plan.baseSegments.length,
+        overlayTracks: plan.overlayTracks.length,
+        overlaySegments: plan.overlayTracks.reduce(
+          (acc, track) => acc + track.segments.length,
+          0,
+        ),
         audioClips: plan.audioPlans.length,
         watermark: job.watermark,
       },

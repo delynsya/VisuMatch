@@ -1,7 +1,26 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import path from 'path';
 
+// Load core-api/.env explicitly (independent of the current working directory)
+// and always override stale shell values. This must happen before any config
+// value (including Midtrans credentials) is read.
+dotenv.config({
+  path: path.resolve(__dirname, '../../.env'),
+  override: true,
+});
+
 const isProduction = process.env.NODE_ENV === 'production';
+
+function cleanEnvValue(raw: string | undefined): string {
+  return String(raw || '')
+    .replace(/^\s*["']|["']\s*$/g, '')
+    .replace(/[\r\n\t]/g, '')
+    .trim();
+}
+
+function cleanSecret(raw: string | undefined): string {
+  return cleanEnvValue(raw).replace(/\s+/g, '');
+}
 
 function required(name: string): string {
   const value = process.env[name];
@@ -67,13 +86,18 @@ export const config = {
   expiryReminderDays: positiveInt(process.env.EXPIRY_REMINDER_DAYS, 3),
 
   // Midtrans (sandbox)
-  midtransMock: process.env.MIDTRANS_MOCK !== 'false',
-  midtransMode: process.env.MIDTRANS_MODE || 'sandbox',
-  midtransServerKey: process.env.MIDTRANS_SERVER_KEY || '',
-  midtransClientKey: process.env.MIDTRANS_CLIENT_KEY || '',
-  midtransSnapUrl: process.env.MIDTRANS_SNAP_URL || 'https://app.sandbox.midtrans.com/snap/snap.js',
-  midtransApiBase: process.env.MIDTRANS_API_BASE || 'https://api.sandbox.midtrans.com',
-  midtransSnapBase: process.env.MIDTRANS_SNAP_BASE || 'https://app.sandbox.midtrans.com',
+  midtransMode: cleanEnvValue(process.env.MIDTRANS_MODE) || 'sandbox',
+  midtransServerKey: cleanSecret(process.env.MIDTRANS_SERVER_KEY),
+  midtransClientKey: cleanSecret(process.env.MIDTRANS_CLIENT_KEY),
+  midtransSnapUrl:
+    cleanEnvValue(process.env.MIDTRANS_SNAP_URL) ||
+    'https://app.sandbox.midtrans.com/snap/snap.js',
+  midtransApiBase:
+    cleanEnvValue(process.env.MIDTRANS_API_BASE) ||
+    'https://api.sandbox.midtrans.com',
+  midtransSnapBase:
+    cleanEnvValue(process.env.MIDTRANS_SNAP_BASE) ||
+    'https://app.sandbox.midtrans.com',
   midtransVerifyStatus: process.env.MIDTRANS_VERIFY_STATUS !== 'false',
   midtransExpiryMinutes: positiveInt(process.env.MIDTRANS_EXPIRY_MINUTES, 1440),
 };

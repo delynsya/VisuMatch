@@ -1,4 +1,4 @@
-<script setup>
+﻿<script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { CircleAlert } from 'lucide-vue-next'
@@ -17,13 +17,19 @@ import { useTimelineHistory } from '../composables/useTimelineHistory'
 import { useAudioGraph } from '../composables/useAudioGraph'
 import { useTransport } from '../composables/useTransport'
 import { useEditorState } from '../composables/useEditorState'
+import { useSettingsModal } from '../composables/useSettingsModal'
 import {
   formatResolution,
   isAudioFileName,
   resolveClipPreviewUrl,
 } from '../utils/media'
 import { clamp } from '../utils/time'
-import { DEFAULT_TEXT_PRESET, resolveTextPreset, textPresetStyle } from '../utils/textOverlay'
+import { DEFAULT_TEXT_PRESET, textPresetStyle } from '../utils/textOverlay'
+import {
+  MAX_TRANSITION_DURATION,
+  MIN_TRANSITION_DURATION,
+  resolveTransitionPreset,
+} from '../utils/transitions'
 
 const route = useRoute()
 const router = useRouter()
@@ -53,13 +59,6 @@ const regenKeyword = ref('')
 const arollMedia = computed(() => project.value?.media_aroll?.[0] || null)
 const selectedAudioClip = ref(null)
 const selectedTextClip = ref(null)
-
-const isAutoCaptioning = ref(false)
-const captionLanguage = ref('id')
-const captionPreset = ref(DEFAULT_TEXT_PRESET)
-const captionDrafts = ref([])
-const captionMessage = ref('')
-const captionError = ref('')
 
 const arollStreamUrl = computed(() => {
   if (!arollMedia.value || !projectId.value) return null
@@ -111,6 +110,8 @@ const searchSource = ref('all')
 const isSearching = ref(false)
 const searchResults = ref([])
 const searchWarnings = ref([])
+const searchMessage = ref('')
+const searchSuggestions = ref([])
 const addingClipId = ref(null)
 
 const alternativeResults = ref([])
@@ -125,23 +126,40 @@ const {
   audioClips,
   brollFades,
   textClips,
+  tracks,
+  clipSettings,
   load: loadEditorState,
   syncMedia,
   updateAudioClip,
   splitAudioClip,
+  trimAudioClipFront,
+  trimAudioClipBack,
   deleteAudioClip,
   addTextClip,
-  addTextClips,
   updateTextClip,
   splitTextClip,
+  trimTextClipFront,
+  trimTextClipBack,
   deleteTextClip,
   setBrollFade,
   getBrollFade,
+  transitions,
+  getTransition,
+  setTransition,
+  removeTransition,
+  addTrack,
+  updateTrack,
+  removeTrack,
+  ensureVideoTracks,
+  getClipSettings,
+  setClipSettings,
+  copyClipSettings,
   flush: flushEditorState,
 } = useEditorState()
 
 const previewPlayerRef = ref(null)
 const audioGraph = useAudioGraph()
+const settingsModal = useSettingsModal()
 
 const {
   currentTime,
@@ -168,6 +186,190 @@ const {
   brollUrlFor: resolveClipPreviewUrl,
   graph: audioGraph,
 })
+
+const visibleVideoTracks = computed(() =>
+  (tracks.value || [])
+    .filter((track) => track.kind === 'video' && !track.hidden)
+    .sort((a, b) => a.order - b.order),
+)
+
+const activeVideoLayers = computed(() => {
+  const time = currentTime.value
+  const layers = []
+  for (const track of visibleVideoTracks.value) {
+    const clips = timeline.value
+      .filter((clip) => (clip.track_layer || 'V2') === track.id)
+      .sort((a, b) => a.start_pos - b.start_pos)
+    for (let index = 0; index < clips.length; index += 1) {
+      const clip = clips[index]
+      const previous = index > 0 ? clips[index - 1] : null
+      const transition = getTransition(clip.edl_id)
+      const adjacent =
+        previous && Math.abs(previous.end_pos - clip.start_pos) < 0.02
+      const maxTransition = previous
+        ? Math.min(
+            (previous.end_pos - previous.start_pos) / 2,
+            (clip.end_pos - clip.start_pos) / 2,
+          )
+        : 0
+      const duration = transition
+        ? Math.min(transition.duration || 0, maxTransition)
+        : 0
+
+      if (
+        transition &&
+        adjacent &&
+        duration > 0 &&
+        time >= clip.start_pos - 0.001 &&
+        time < clip.start_pos + duration
+      ) {
+        const progress = clamp((time - clip.start_pos) / duration, 0, 1)
+        const previousSrc = resolveClipPreviewUrl(previous)
+        if (previousSrc) {
+          layers.push({
+            clip: previous,
+            track,
+            src: previousSrc,
+            settings: getClipSettings(previous.edl_id),
+            transition: {
+              type: transition.type,
+              role: 'outgoing',
+              progress,
+              duration,
+            },
+          })
+        }
+        const src = resolveClipPreviewUrl(clip)
+        if (src) {
+          layers.push({
+            clip,
+            track,
+            src,
+            settings: getClipSettings(clip.edl_id),
+            transition: {
+              type: transition.type,
+              role: 'incoming',
+              progress,
+              duration,
+            },
+          })
+        }
+        continue
+      }
+
+      if (time < clip.start_pos - 0.001 || time >= clip.end_pos - 0.001) continue
+      const src = resolveClipPreviewUrl(clip)
+      if (!src) continue
+      layers.push({
+        clip,
+        track,
+        src,
+        settings: getClipSettings(clip.edl_id),
+      })
+    }
+  }
+  return layers
+})
+
+const selectedClipSettings = computed(() =>
+  selectedClip.value ? getClipSettings(selectedClip.value.edl_id) : null,
+)
+
+const transitionContextFor = (clip) => {
+  if (!clip) return null
+  const trackId = clip.track_layer || 'V2'
+  const clips = timeline.value
+    .filter((item) => (item.track_layer || 'V2') === trackId)
+    .sort((a, b) => a.start_pos - b.start_pos)
+  const index = clips.findIndex((item) => item.edl_id === clip.edl_id)
+  if (index <= 0) return null
+  const previous = clips[index - 1]
+  if (Math.abs(previous.end_pos - clip.start_pos) > 0.02) return null
+  const previousLength = previous.end_pos - previous.start_pos
+  const clipLength = clip.end_pos - clip.start_pos
+  const maxDuration = Math.min(
+    MAX_TRANSITION_DURATION,
+    Math.min(previousLength, clipLength) / 2,
+  )
+  if (maxDuration < MIN_TRANSITION_DURATION) return null
+  return { previous, maxDuration: Math.round(maxDuration * 100) / 100 }
+}
+
+const selectedTransitionContext = computed(() =>
+  selectedClip.value ? transitionContextFor(selectedClip.value) : null,
+)
+
+const selectedTransition = computed(() =>
+  selectedClip.value ? getTransition(selectedClip.value.edl_id) : null,
+)
+
+const selectedTransitionMax = computed(
+  () => selectedTransitionContext.value?.maxDuration || MAX_TRANSITION_DURATION,
+)
+
+const handleApplyTransition = ({ edlId, type, fromDrop = false } = {}) => {
+  const clip = edlId
+    ? timeline.value.find((item) => item.edl_id === edlId)
+    : fromDrop
+      ? null
+      : selectedClip.value
+  if (!clip) {
+    showToast(
+      fromDrop
+        ? 'Letakkan transisi tepat di batas dua klip yang bersebelahan'
+        : 'Pilih klip terlebih dahulu untuk menambahkan transisi',
+      'info',
+    )
+    return
+  }
+  const context = transitionContextFor(clip)
+  if (!context) {
+    showToast(
+      'Transisi hanya bisa diletakkan di batas dua klip yang bersebelahan di track yang sama',
+      'info',
+    )
+    return
+  }
+  const preset = resolveTransitionPreset(type)
+  const existing = getTransition(clip.edl_id)
+  const duration = Math.min(
+    context.maxDuration,
+    existing?.duration || Math.min(0.5, context.maxDuration),
+  )
+  const applied = setTransition(
+    clip.edl_id,
+    { type: preset.key, duration },
+    api,
+  )
+  if (!applied) {
+    showToast('Jenis transisi tidak dikenal', 'error')
+    return
+  }
+  selectClip(clip, { resetPlayhead: false })
+  showToast(`Transisi ${preset.label} diterapkan di awal klip`, 'success')
+}
+
+const handleTransitionDuration = (value) => {
+  const clip = selectedClip.value
+  if (!clip) return
+  const context = transitionContextFor(clip)
+  if (!context) return
+  const duration = clamp(
+    Number(value) || MIN_TRANSITION_DURATION,
+    MIN_TRANSITION_DURATION,
+    context.maxDuration,
+  )
+  setTransition(clip.edl_id, { duration }, api)
+  refreshTransport()
+}
+
+const handleRemoveTransition = () => {
+  const clip = selectedClip.value
+  if (!clip) return
+  removeTransition(clip.edl_id, api)
+  refreshTransport()
+  showToast('Transisi dihapus', 'success')
+}
 
 const pipelineStages = [
   { key: 'transcribe', label: 'Transkrip' },
@@ -238,6 +440,10 @@ const loadTimeline = async () => {
   try {
     const res = await api.getTimeline(projectId.value)
     timeline.value = res.timeline || []
+    ensureVideoTracks(
+      timeline.value.map((clip) => clip.track_layer || 'V2'),
+      api,
+    )
     if (selectedClip.value) {
       const refreshed = timeline.value.find(
         (item) => item.edl_id === selectedClip.value.edl_id,
@@ -539,9 +745,10 @@ const handleAddText = () => {
   }
 }
 
-const handleTextPatch = ({ id, start, end }) => {
-  if (!id) return
-  updateTextClip(id, { start, end }, api)
+const handleTextPatch = (payload) => {
+  if (!payload?.id) return
+  const { id, ...patch } = payload
+  updateTextClip(id, patch, api)
   syncSelectedTextClip(id)
 }
 
@@ -562,91 +769,6 @@ const handleTextContent = ({ id, text }) => {
   if (!id) return
   updateTextClip(id, { text }, api)
   syncSelectedTextClip(id)
-}
-
-const handleAutoCaption = async () => {
-  if (!projectId.value || isAutoCaptioning.value) return
-  if (!arollMedia.value) {
-    captionMessage.value =
-      'Unggah A-Roll terlebih dahulu agar transkripsi lirik bisa dibuat.'
-    return
-  }
-  isAutoCaptioning.value = true
-  captionError.value = ''
-  captionMessage.value = ''
-  captionDrafts.value = []
-  try {
-    const projectLanguage = project.value?.ai_settings?.language || 'id'
-    let segments = (project.value?.media_aroll?.[0]?.transcripts || [])
-      .map((item) => ({
-        start: Number(item.start_time),
-        end: Number(item.end_time),
-        text: String(item.text_content || '').trim(),
-      }))
-      .filter((item) => item.text)
-
-    if (segments.length === 0 || captionLanguage.value !== projectLanguage) {
-      const res = await api.transcribe(projectId.value, captionLanguage.value)
-      segments = (res?.segments || [])
-        .map((item) => ({
-          start: Number(item.start),
-          end: Number(item.end),
-          text: String(item.text || '').trim(),
-        }))
-        .filter((item) => item.text)
-      await loadProjectDetail()
-    }
-
-    if (segments.length === 0) {
-      captionMessage.value =
-        'Tidak ada lirik terdeteksi pada lagu ini. Tambahkan teks secara manual.'
-      return
-    }
-
-    captionDrafts.value = segments.map((item, index) => ({
-      id: `caption-${index}`,
-      text: item.text,
-      start: item.start,
-      end: item.end,
-    }))
-    captionMessage.value = `${segments.length} baris lirik siap diterapkan. Edit teks bila perlu.`
-  } catch (err) {
-    captionError.value = err?.message || 'Gagal mengambil transkripsi lagu.'
-  } finally {
-    isAutoCaptioning.value = false
-  }
-}
-
-const handleCaptionDraft = ({ index, text }) => {
-  if (index == null || !captionDrafts.value[index]) return
-  captionDrafts.value = captionDrafts.value.map((item, idx) =>
-    idx === index ? { ...item, text } : item,
-  )
-}
-
-const handleApplyCaptions = () => {
-  const drafts = captionDrafts.value.filter((item) => String(item.text || '').trim())
-  if (drafts.length === 0) {
-    showToast('Tidak ada teks caption untuk diterapkan', 'info')
-    return
-  }
-  const preset = resolveTextPreset(captionPreset.value)
-  const created = addTextClips(
-    drafts.map((item) => ({
-      text: item.text.trim(),
-      start: item.start,
-      duration: Math.max(0.3, item.end - item.start),
-      ...preset.style,
-      preset: preset.key,
-    })),
-    api,
-  )
-  captionDrafts.value = []
-  captionMessage.value = `${created.length} klip teks ditambahkan ke track T1.`
-  showToast(`${created.length} klip caption ditambahkan`, 'success')
-  if (created.length > 0) {
-    selectTextClip(created[0], { resetPlayhead: false })
-  }
 }
 
 const selectedBrollFade = computed(() =>
@@ -688,6 +810,13 @@ const handleBrollFade = (key, value) => {
   const clip = selectedClip.value
   if (!clip) return
   setBrollFade(clip.edl_id, key, value, api)
+  refreshTransport()
+}
+
+const handleBrollClipFade = ({ edlId, fadeIn, fadeOut } = {}) => {
+  if (edlId == null) return
+  if (fadeIn != null) setBrollFade(edlId, 'fadeIn', fadeIn, api)
+  if (fadeOut != null) setBrollFade(edlId, 'fadeOut', fadeOut, api)
   refreshTransport()
 }
 
@@ -748,6 +877,111 @@ const handleClipRangePatch = async ({ edlId, start, end }) => {
   } catch {
     await loadTimeline()
   }
+}
+
+const handleAddTrack = () => {
+  const track = addTrack(api)
+  if (track) {
+    showToast(`Track ${track.name} ditambahkan`, 'success')
+  }
+  return track
+}
+
+const handlePatchTrack = (patch) => {
+  if (!patch?.id) return
+  updateTrack(patch.id, patch, api)
+}
+
+const handleDeleteTrack = async (track) => {
+  if (!track?.id) return
+  const sameKind = tracks.value.filter((item) => item.kind === track.kind)
+  if (sameKind.length <= 1) {
+    showToast(
+      track.kind === 'video'
+        ? 'Minimal harus tersisa satu track video.'
+        : track.kind === 'audio'
+          ? 'Minimal harus tersisa satu track audio.'
+          : 'Minimal harus tersisa satu track teks.',
+      'info',
+    )
+    return
+  }
+
+  const trackVideoClips = timeline.value.filter(
+    (clip) => (clip.track_layer || 'V2') === track.id,
+  )
+  const clipCount =
+    track.kind === 'video'
+      ? trackVideoClips.length
+      : track.kind === 'text'
+        ? textClips.value.length
+        : audioClips.value.length
+
+  if (
+    clipCount > 0 &&
+    !window.confirm(
+      `Track ${track.id} berisi ${clipCount} klip. Hapus track beserta klipnya?`,
+    )
+  ) {
+    return
+  }
+
+  try {
+    for (const clip of trackVideoClips) {
+      await api.deleteTimeline(clip.edl_id)
+    }
+  } catch {
+    // handled by api
+  }
+
+  if (selectedClip.value && trackVideoClips.some((clip) => clip.edl_id === selectedClip.value.edl_id)) {
+    selectedClip.value = null
+  }
+  if (track.kind === 'text' && selectedTextClip.value) {
+    selectedTextClip.value = null
+  }
+  if (track.kind === 'audio' && selectedAudioClip.value) {
+    selectedAudioClip.value = null
+  }
+
+  const result = removeTrack(track.id, api)
+  if (!result.ok) {
+    showToast('Track tidak dapat dihapus.', 'info')
+    return
+  }
+
+  refreshTransport()
+  await loadTimeline()
+  showToast(`Track ${track.id} dihapus`, 'success')
+}
+
+const handleMoveClipTrack = async ({ edlId, trackId } = {}) => {
+  if (!projectId.value || !edlId || !trackId) return
+  const clip = timeline.value.find((item) => item.edl_id === edlId)
+  if (!clip) return
+  const target = trackId === '__new__' ? handleAddTrack()?.id : trackId
+  if (!target || target === clip.track_layer) return
+  try {
+    const res = await api.patchTimeline(projectId.value, edlId, {
+      track_layer: target,
+    })
+    timeline.value = timeline.value.map((item) =>
+      item.edl_id === edlId ? res.timeline_item : item,
+    )
+    if (selectedClip.value?.edl_id === edlId) {
+      selectedClip.value = res.timeline_item
+    }
+    showToast(`Klip dipindah ke ${target}`, 'success')
+    await loadTimeline()
+  } catch {
+    await loadTimeline()
+  }
+}
+
+const handleClipSettings = (payload) => {
+  if (!payload?.id) return
+  setClipSettings(payload.id, payload.patch || {}, api)
+  refreshTransport()
 }
 
 const applyHistoryEntry = async (entry, target) => {
@@ -814,13 +1048,13 @@ const handleRenameProject = async (name) => {
   }
 }
 
-const handleRegenerateClip = async () => {
+const handleRegenerateClip = async (payload) => {
   if (!selectedClip.value) return
   isRegenerating.value = true
   try {
     const res = await api.regenerateTimeline(
       selectedClip.value.edl_id,
-      regenKeyword.value.trim() || undefined,
+      payload || regenKeyword.value.trim() || undefined,
     )
     showToast('Klip B-Roll diperbarui', 'success')
     selectedClip.value = res.timeline_item
@@ -858,6 +1092,11 @@ const handleDeleteSelection = async (edlId) => {
 const handleDeleteClip = async (edlId) => {
   const targetId = edlId || selectedClip.value?.edl_id
   if (!targetId) return
+  const targetClip = timeline.value.find((item) => item.edl_id === targetId)
+  if (isClipTrackLocked(targetClip)) {
+    showToast('Track klip terkunci. Buka kunci untuk menghapus klip.', 'info')
+    return
+  }
   if (!window.confirm('Hapus klip ini dari timeline?')) return
   try {
     await api.deleteTimeline(targetId)
@@ -871,7 +1110,24 @@ const handleDeleteClip = async (edlId) => {
   }
 }
 
-const handleSplitSelection = () => {
+const isClipTrackLocked = (clip) => {
+  if (!clip) return false
+  const track = tracks.value.find(
+    (item) => item.id === (clip.track_layer || 'V2'),
+  )
+  return Boolean(track?.locked)
+}
+
+const clipUnderPlayhead = (collection, getStart, getEnd, margin = 0.2) => {
+  const at = currentTime.value
+  return (
+    collection.find(
+      (clip) => at > getStart(clip) + margin && at < getEnd(clip) - margin,
+    ) || null
+  )
+}
+
+const handleSplitSelection = async () => {
   if (selectedTextClip.value) {
     const clip = selectedTextClip.value
     const at = currentTime.value
@@ -901,12 +1157,148 @@ const handleSplitSelection = () => {
     }
     return
   }
-  handleSplitClip()
+  if (selectedClip.value) {
+    await handleSplitClip(selectedClip.value)
+    return
+  }
+
+  const textTarget = clipUnderPlayhead(
+    textClips.value,
+    (clip) => clip.start,
+    (clip) => clip.end,
+  )
+  if (textTarget) {
+    const right = splitTextClip(textTarget.id, currentTime.value, api)
+    if (right) {
+      selectTextClip(right, { resetPlayhead: false })
+      showToast('Klip teks di bawah playhead dibagi', 'success')
+    }
+    return
+  }
+
+  const audioTarget = clipUnderPlayhead(
+    audioClips.value,
+    (clip) => clip.start,
+    (clip) => clip.start + Math.max(0.2, clip.offsetEnd - clip.offsetStart),
+  )
+  if (audioTarget) {
+    const right = splitAudioClip(audioTarget.id, currentTime.value, api)
+    if (right) {
+      selectedAudioClip.value = right
+      refreshTransport()
+      showToast('Klip audio di bawah playhead dibagi', 'success')
+    }
+    return
+  }
+
+  const videoTarget = clipUnderPlayhead(
+    timeline.value,
+    (clip) => clip.start_pos,
+    (clip) => clip.end_pos,
+    0.15,
+  )
+  if (videoTarget) {
+    await handleSplitClip(videoTarget)
+    return
+  }
+
+  showToast('Letakkan playhead di atas klip yang ingin dibagi', 'info')
 }
 
-const handleSplitClip = async () => {
-  const clip = selectedClip.value
+const handleTrimSelection = async (direction) => {
+  const at = currentTime.value
+  const inside = (start, end, margin = 0.2) =>
+    at > start + margin && at < end - margin
+  const applyText = (clip) => {
+    if (!clip) return false
+    if (!inside(clip.start, clip.end)) {
+      showToast('Letakkan playhead di dalam klip teks terlebih dahulu', 'info')
+      return true
+    }
+    const updated =
+      direction === 'front'
+        ? trimTextClipFront(clip.id, at, api)
+        : trimTextClipBack(clip.id, at, api)
+    if (updated) {
+      syncSelectedTextClip(clip.id)
+      showToast('Klip teks dipotong di playhead', 'success')
+    }
+    return true
+  }
+  const applyAudio = (clip) => {
+    if (!clip) return false
+    const end = clip.start + Math.max(0.2, clip.offsetEnd - clip.offsetStart)
+    if (!inside(clip.start, end)) {
+      showToast('Letakkan playhead di dalam klip audio terlebih dahulu', 'info')
+      return true
+    }
+    const updated =
+      direction === 'front'
+        ? trimAudioClipFront(clip.id, at, api)
+        : trimAudioClipBack(clip.id, at, api)
+    if (updated) {
+      syncSelectedAudioClip(clip.id)
+      refreshTransport()
+      showToast('Klip audio dipotong di playhead', 'success')
+    }
+    return true
+  }
+  const applyVideo = async (clip) => {
+    if (!clip) return false
+    if (!inside(clip.start_pos, clip.end_pos, 0.15)) {
+      showToast('Letakkan playhead di dalam klip video terlebih dahulu', 'info')
+      return true
+    }
+    if (isClipTrackLocked(clip)) {
+      showToast('Track klip terkunci. Buka kunci untuk memotong klip.', 'info')
+      return true
+    }
+    await handleClipRangePatch({
+      edlId: clip.edl_id,
+      start: direction === 'front' ? at : clip.start_pos,
+      end: direction === 'back' ? at : clip.end_pos,
+    })
+    refreshTransport()
+    showToast('Klip video dipotong di playhead', 'success')
+    return true
+  }
+
+  if (selectedTextClip.value && applyText(selectedTextClip.value)) return
+  if (selectedAudioClip.value && applyAudio(selectedAudioClip.value)) return
+  if (selectedClip.value && (await applyVideo(selectedClip.value))) return
+
+  const textTarget = clipUnderPlayhead(
+    textClips.value,
+    (clip) => clip.start,
+    (clip) => clip.end,
+  )
+  if (textTarget && applyText(textTarget)) return
+
+  const audioTarget = clipUnderPlayhead(
+    audioClips.value,
+    (clip) => clip.start,
+    (clip) => clip.start + Math.max(0.2, clip.offsetEnd - clip.offsetStart),
+  )
+  if (audioTarget && applyAudio(audioTarget)) return
+
+  const videoTarget = clipUnderPlayhead(
+    timeline.value,
+    (clip) => clip.start_pos,
+    (clip) => clip.end_pos,
+    0.15,
+  )
+  if (videoTarget && (await applyVideo(videoTarget))) return
+
+  showToast('Letakkan playhead di atas klip yang ingin dipotong', 'info')
+}
+
+const handleSplitClip = async (target) => {
+  const clip = target || selectedClip.value
   if (!clip || !projectId.value) return
+  if (isClipTrackLocked(clip)) {
+    showToast('Track klip terkunci. Buka kunci untuk membagi klip.', 'info')
+    return
+  }
   const at = currentTime.value
   if (at <= clip.start_pos + 0.15 || at >= clip.end_pos - 0.15) {
     showToast('Letakkan playhead di dalam klip yang dipilih', 'info')
@@ -920,6 +1312,7 @@ const handleSplitClip = async () => {
 
   const before = { start_pos: clip.start_pos, end_pos: clip.end_pos }
   const originalEnd = clip.end_pos
+  const originalFade = getBrollFade(clip.edl_id)
   isPatchingClip.value = true
   try {
     await api.patchTimeline(projectId.value, clip.edl_id, {
@@ -939,11 +1332,25 @@ const handleSplitClip = async () => {
       payload.provider = clip.b_roll?.provider || 'pexels'
       payload.preview_url = clip.b_roll?.source_url
       payload.q = clip.b_roll?.search_query || 'b-roll'
+      if (clip.b_roll?.external_id) payload.external_id = clip.b_roll.external_id
+      if (clip.b_roll?.tags) payload.tags = String(clip.b_roll.tags).split(',').map((t) => t.trim()).filter(Boolean)
     }
 
-    await api.addTimelineFromSearch(projectId.value, payload)
+    const res = await api.addTimelineFromSearch(projectId.value, payload)
+    const newItem = res?.timeline_item
+    if (newItem) {
+      copyClipSettings(clip.edl_id, newItem.edl_id, api)
+    }
+    if (newItem && (originalFade.fadeIn > 0 || originalFade.fadeOut > 0)) {
+      setBrollFade(newItem.edl_id, 'fadeIn', originalFade.fadeIn, api)
+      setBrollFade(newItem.edl_id, 'fadeOut', originalFade.fadeOut, api)
+    }
     showToast('Klip dibagi di playhead', 'success')
     await loadTimeline()
+    if (newItem) {
+      const refreshed = timeline.value.find((item) => item.edl_id === newItem.edl_id)
+      if (refreshed) selectClip(refreshed, { resetPlayhead: false })
+    }
   } catch {
     try {
       await api.patchTimeline(projectId.value, clip.edl_id, before)
@@ -964,6 +1371,8 @@ const handleSearchBroll = async () => {
   isSearching.value = true
   searchResults.value = []
   searchWarnings.value = []
+  searchMessage.value = ''
+  searchSuggestions.value = []
   try {
     const res = await api.searchBroll({
       q: searchQuery.value.trim(),
@@ -972,11 +1381,19 @@ const handleSearchBroll = async () => {
     })
     searchResults.value = res.results || []
     searchWarnings.value = res.warnings || []
+    searchMessage.value = res.message || ''
+    searchSuggestions.value = res.suggestions || []
   } catch {
     // handled by api
   } finally {
     isSearching.value = false
   }
+}
+
+const handleSearchSuggestion = (value) => {
+  if (!value) return
+  searchQuery.value = value
+  handleSearchBroll()
 }
 
 const normalizeIncoming = (item) => {
@@ -1067,7 +1484,7 @@ const handleSearchAlternatives = async () => {
     const res = await api.searchBroll({
       q: keyword,
       source: 'external',
-      per_page: 4,
+      per_page: 6,
     })
     alternativeResults.value = res.results || []
   } catch {
@@ -1078,9 +1495,21 @@ const handleSearchAlternatives = async () => {
 }
 
 const handleUseAlternative = (item) => {
-  regenKeyword.value = item.title || regenKeyword.value
+  if (!item) return
+  if (!item.preview_url) {
+    showToast('Klip alternatif tidak memiliki URL video', 'error')
+    return
+  }
+  const query = item.title || regenKeyword.value
+  regenKeyword.value = query
   alternativeResults.value = []
-  handleRegenerateClip()
+  handleRegenerateClip({
+    preview_url: item.preview_url,
+    provider: item.provider || 'pixabay',
+    external_id: item.id !== undefined ? String(item.id) : undefined,
+    tags: Array.isArray(item.tags) ? item.tags : [],
+    search_query: query,
+  })
 }
 
 const openExportDialog = () => {
@@ -1108,6 +1537,8 @@ const handleExportTimeline = async (format = 'xml') => {
 const assetPanelRef = ref(null)
 
 const handleGlobalKeydown = (event) => {
+  if (settingsModal.isOpen.value) return
+
   if (isBrollModalOpen.value) {
     if (event.key === 'Escape') {
       event.preventDefault()
@@ -1145,9 +1576,32 @@ const handleGlobalKeydown = (event) => {
   }
 
   if (
+    (event.key === 'q' || event.key === 'Q') &&
+    !isInput &&
+    !event.ctrlKey &&
+    !event.metaKey
+  ) {
+    event.preventDefault()
+    handleTrimSelection('front')
+    return
+  }
+
+  if (
+    (event.key === 'w' || event.key === 'W') &&
+    !isInput &&
+    !event.ctrlKey &&
+    !event.metaKey
+  ) {
+    event.preventDefault()
+    handleTrimSelection('back')
+    return
+  }
+
+  if (
     (event.key === 's' || event.key === 'S') &&
     !isInput &&
-    (selectedClip.value || selectedAudioClip.value || selectedTextClip.value)
+    !event.ctrlKey &&
+    !event.metaKey
   ) {
     event.preventDefault()
     handleSplitSelection()
@@ -1243,6 +1697,7 @@ onUnmounted(() => {
       @open-ai="openBrollModal"
       @toggle-left="leftCollapsed = !leftCollapsed"
       @toggle-right="rightCollapsed = !rightCollapsed"
+      @open-settings="settingsModal.open()"
     />
 
     <div
@@ -1281,6 +1736,8 @@ onUnmounted(() => {
             :is-searching="isSearching"
             :search-results="searchResults"
             :search-warnings="searchWarnings"
+            :search-message="searchMessage"
+            :search-suggestions="searchSuggestions"
             :ai-clips="aiClips"
             :internal-assets="internalAssets"
             :is-loading-internal="isLoadingInternal"
@@ -1290,16 +1747,11 @@ onUnmounted(() => {
             :is-generating-broll="isGeneratingBroll"
             :text-clips="textClips"
             :selected-text-clip="selectedTextClip"
-            :is-auto-captioning="isAutoCaptioning"
-            :caption-drafts="captionDrafts"
-            :caption-language="captionLanguage"
-            :caption-preset="captionPreset"
-            :caption-message="captionMessage"
-            :caption-error="captionError"
             @update:activeTab="activeTab = $event"
             @update:searchQuery="searchQuery = $event"
             @update:searchSource="searchSource = $event"
             @search="handleSearchBroll"
+            @search-suggestion="handleSearchSuggestion"
             @add-item="handleAddItem"
             @add-internal="handleAddInternalToTimeline"
             @refresh-internal="loadInternalAssets"
@@ -1307,12 +1759,8 @@ onUnmounted(() => {
             @select-clip="selectClip"
             @upload-aroll="triggerUploadARoll"
             @add-text="handleAddText"
-            @auto-caption="handleAutoCaption"
-            @apply-captions="handleApplyCaptions"
-            @update:captionLanguage="captionLanguage = $event"
-            @update:captionPreset="captionPreset = $event"
-            @update:captionDraft="handleCaptionDraft"
             @select-text="selectTextClip"
+            @apply-transition="handleApplyTransition"
           />
         </div>
 
@@ -1341,6 +1789,10 @@ onUnmounted(() => {
               :is-uploading="isUploading"
               :text-clips="textClips"
               :selected-text-clip="selectedTextClip"
+              :video-layers="activeVideoLayers"
+              :selected-clip="selectedClip"
+              :clip-settings="clipSettings"
+              :broll-fades="brollFades"
               @update:aspectRatio="aspectRatio = $event"
               @toggle-play="togglePlay"
               @rewind="rewindTimeline"
@@ -1348,6 +1800,8 @@ onUnmounted(() => {
               @select-text="selectTextClip"
               @update:textPosition="handleTextPosition"
               @update:textContent="handleTextContent"
+              @select-clip="selectClip($event, { resetPlayhead: false })"
+              @update:clipSettings="handleClipSettings"
             />
           </div>
         </div>
@@ -1378,14 +1832,20 @@ onUnmounted(() => {
             :regen-keyword="regenKeyword"
             :alternative-results="alternativeResults"
             :is-searching-alternatives="isSearchingAlternatives"
+            :clip-settings="selectedClipSettings"
+            :transition="selectedTransition"
+            :transition-max="selectedTransitionMax"
             @update:clipStart="clipStart = $event"
             @update:clipEnd="clipEnd = $event"
+            @update:transitionDuration="handleTransitionDuration"
+            @remove-transition="handleRemoveTransition"
             @update:regenKeyword="regenKeyword = $event"
             @patch="handlePatchClip()"
             @regenerate="handleRegenerateClip"
             @delete="handleDeleteSelection(selectedClip?.edl_id)"
             @search-alternatives="handleSearchAlternatives"
             @use-alternative="handleUseAlternative"
+            @update:clipSettings="handleClipSettings"
             @update:brollFade="handleBrollFade($event.key, $event.value)"
             @update:audioSetting="handleAudioSetting($event)"
             @split-audio="handleSplitSelection"
@@ -1416,6 +1876,10 @@ onUnmounted(() => {
           :selected-audio-clip="selectedAudioClip"
           :text-clips="textClips"
           :selected-text-clip="selectedTextClip"
+          :broll-fades="brollFades"
+          :transitions="transitions"
+          :tracks="tracks"
+          :clip-settings="clipSettings"
           :max-duration="maxTimelineDuration"
           :current-time="currentTime"
           :aroll-media="arollMedia"
@@ -1429,13 +1893,21 @@ onUnmounted(() => {
           @patch-audio="handleAudioClipPatch"
           @patch-text="handleTextPatch"
           @audio-fade="handleAudioClipFade"
+          @broll-fade="handleBrollClipFade"
           @drop-asset="handleDropAsset"
           @drop-files="handleDrop"
           @drag-over="isDraggingOver = $event"
           @upload-aroll="triggerUploadARoll"
           @split="handleSplitSelection"
+          @trim-front="handleTrimSelection('front')"
+          @trim-back="handleTrimSelection('back')"
+          @apply-transition="handleApplyTransition"
           @delete="handleDeleteSelection(selectedClip?.edl_id)"
           @refresh="loadTimeline"
+          @add-track="handleAddTrack"
+          @patch-track="handlePatchTrack"
+          @delete-track="handleDeleteTrack"
+          @move-clip-track="handleMoveClipTrack"
         />
       </div>
     </div>
@@ -1475,6 +1947,7 @@ onUnmounted(() => {
       :open="isExportDialogOpen"
       :project-id="projectId"
       :project-name="project?.project_name || ''"
+      :before-export="() => flushEditorState(api)"
       @close="isExportDialogOpen = false"
       @export-timeline="handleExportTimeline"
     />

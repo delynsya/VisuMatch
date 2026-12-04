@@ -3,6 +3,7 @@ import { effectivePlan, serializeUser } from '../src/controllers/authController.
 import {
   updateProfileSchema,
   changePasswordSchema,
+  changeEmailCurrentSchema,
   changeEmailRequestSchema,
   changeEmailVerifySchema,
   deleteAccountSchema,
@@ -20,7 +21,7 @@ describe('Account helpers', () => {
     ).toBe('free');
   });
 
-  it('serializes pending email without exposing secrets', () => {
+  it('masks email addresses instead of exposing the raw value', () => {
     const result = serializeUser({
       user_id: 7,
       username: 'creator',
@@ -33,7 +34,10 @@ describe('Account helpers', () => {
     });
 
     expect(result.has_pending_email).toBe(true);
-    expect(result.pending_email).toBe('new@example.com');
+    expect(result.masked_email).toBe('c*****r@example.com');
+    expect(result.masked_pending_email).toBe('n*w@example.com');
+    expect(result).not.toHaveProperty('email');
+    expect(result).not.toHaveProperty('pending_email');
     expect(result).not.toHaveProperty('password_hash');
   });
 });
@@ -67,8 +71,23 @@ describe('Account schemas', () => {
   });
 
   it('validates email change payloads', () => {
-    expect(changeEmailRequestSchema.safeParse({ new_email: 'new@example.com' }).success).toBe(true);
-    expect(changeEmailRequestSchema.safeParse({ new_email: 'not-an-email' }).success).toBe(false);
+    expect(changeEmailCurrentSchema.safeParse({ current_email: 'old@example.com' }).success).toBe(true);
+    expect(changeEmailCurrentSchema.safeParse({ current_email: 'not-an-email' }).success).toBe(false);
+    expect(
+      changeEmailRequestSchema.safeParse({
+        current_email: 'old@example.com',
+        new_email: 'new@example.com',
+      }).success,
+    ).toBe(true);
+    expect(
+      changeEmailRequestSchema.safeParse({ current_email: 'old@example.com' }).success,
+    ).toBe(false);
+    expect(
+      changeEmailRequestSchema.safeParse({
+        current_email: 'old@example.com',
+        new_email: 'not-an-email',
+      }).success,
+    ).toBe(false);
     expect(changeEmailVerifySchema.safeParse({ code: '123456' }).success).toBe(true);
     expect(changeEmailVerifySchema.safeParse({ code: '12ab56' }).success).toBe(false);
   });

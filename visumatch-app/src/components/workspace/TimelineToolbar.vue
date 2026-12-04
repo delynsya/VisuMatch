@@ -1,5 +1,8 @@
 <script setup>
 import {
+  ArrowLeftToLine,
+  ArrowRightToLine,
+  Layers,
   Magnet,
   RefreshCw,
   Scissors,
@@ -15,6 +18,8 @@ defineProps({
   snapEnabled: { type: Boolean, default: true },
   hasSelection: { type: Boolean, default: false },
   canSplit: { type: Boolean, default: false },
+  canTrimFront: { type: Boolean, default: false },
+  canTrimBack: { type: Boolean, default: false },
   clipCount: { type: Number, default: 0 },
 })
 
@@ -24,8 +29,11 @@ const emit = defineEmits([
   'fit',
   'toggle-snap',
   'split',
+  'trim-front',
+  'trim-back',
   'delete',
   'refresh',
+  'add-track',
 ])
 </script>
 
@@ -48,6 +56,35 @@ const emit = defineEmits([
       >
         <Scissors class="h-3.5 w-3.5" />
         <span class="hidden sm:inline">Split</span>
+      </button>
+      <button
+        type="button"
+        class="flex h-7 items-center gap-1 rounded-chip px-2 text-[11px] text-mist transition-colors hover:bg-raise hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
+        title="Potong depan: hapus klip dari awal sampai playhead (Q)"
+        :disabled="!canTrimFront"
+        @click="emit('trim-front')"
+      >
+        <ArrowLeftToLine class="h-3.5 w-3.5" />
+        <span class="hidden sm:inline">Potong depan</span>
+      </button>
+      <button
+        type="button"
+        class="flex h-7 items-center gap-1 rounded-chip px-2 text-[11px] text-mist transition-colors hover:bg-raise hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
+        title="Potong belakang: hapus klip dari playhead sampai akhir (W)"
+        :disabled="!canTrimBack"
+        @click="emit('trim-back')"
+      >
+        <ArrowRightToLine class="h-3.5 w-3.5" />
+        <span class="hidden sm:inline">Potong belakang</span>
+      </button>
+      <button
+        type="button"
+        class="flex h-7 items-center gap-1 rounded-chip px-2 text-[11px] text-mist transition-colors hover:bg-raise hover:text-ink"
+        title="Tambah track video baru"
+        @click="emit('add-track')"
+      >
+        <Layers class="h-3.5 w-3.5" />
+        <span class="hidden sm:inline">Tambah track</span>
       </button>
       <button
         type="button"

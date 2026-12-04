@@ -4,9 +4,16 @@ import { useRouter, RouterLink } from 'vue-router'
 import { ChevronDown, LogOut, Settings as SettingsIcon, Zap } from 'lucide-vue-next'
 import logoImage from '../assets/Logo.png'
 import { useAuth } from '../stores/auth'
+import { useSettingsModal } from '../composables/useSettingsModal'
 
 const router = useRouter()
 const auth = useAuth()
+const settingsModal = useSettingsModal()
+
+const openSettings = () => {
+  isMenuOpen.value = false
+  settingsModal.open()
+}
 
 const isAppMode = computed(() => {
   return auth.isAuthenticated.value
@@ -57,7 +64,7 @@ onUnmounted(() => document.removeEventListener('click', handleClickOutside))
 
 <template>
   <header class="bg-bay border-b border-edge sticky top-0 z-50 h-[72px] select-none">
-    <div class="w-full px-4 sm:px-6 h-full flex items-center justify-between gap-2 overflow-x-auto">
+    <div class="w-full px-4 sm:px-6 h-full flex items-center justify-between gap-2 overflow-visible">
       
       <!-- SISI KIRI: Logo apa adanya (tinggi 42px), tanpa teks tambahan karena Logo.png sudah memuat nama VisuMatch -->
       <div class="flex items-center flex-shrink-0">
@@ -152,15 +159,15 @@ onUnmounted(() => document.removeEventListener('click', handleClickOutside))
                 {{ auth.isPremium.value ? 'Paket Premium' : 'Paket Free' }}
               </p>
             </div>
-            <RouterLink
-              to="/settings"
-              class="flex items-center gap-2 px-3 py-2.5 text-sm text-ink transition-colors hover:bg-well"
+            <button
+              type="button"
+              class="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm text-ink transition-colors hover:bg-well"
               role="menuitem"
-              @click="isMenuOpen = false"
+              @click="openSettings"
             >
               <SettingsIcon class="h-4 w-4 text-mist" />
               Pengaturan Akun
-            </RouterLink>
+            </button>
             <button
               type="button"
               class="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm text-mist transition-colors hover:bg-well hover:text-ink"

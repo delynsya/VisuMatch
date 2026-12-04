@@ -7,14 +7,15 @@ import {
   Loader2,
   ShieldCheck,
   Sparkles,
-  X,
 } from 'lucide-vue-next'
 import { api } from '../api'
 import { showToast } from '../toast'
 import { useAuth } from '../stores/auth'
+import { useTrialOffer } from '../composables/useTrialOffer'
 
 const router = useRouter()
 const auth = useAuth()
+const { open: openTrialOffer } = useTrialOffer()
 
 const plans = ref([])
 const trialDays = ref(7)
@@ -30,7 +31,6 @@ const isCheckingOut = ref(false)
 const isStartingTrial = ref(false)
 
 const pendingOrder = ref(null)
-const mockPanelOpen = ref(false)
 const snapLoaded = ref(false)
 let pollTimer = null
 
@@ -142,12 +142,13 @@ const pollStatus = (orderId) => {
   const tick = async () => {
     attempts += 1
     try {
-      const res = await api.getBillingTransaction(orderId)
+      // Pull the authoritative status from Midtrans Core API as a fallback for
+      // localhost where the webhook cannot reach the server.
+      const res = await api.syncBillingTransaction(orderId)
       const status = res?.transaction?.status
 
       if (status === 'paid') {
         stopPolling()
-        mockPanelOpen.value = false
         pendingOrder.value = null
         await auth.refreshProfile()
         await loadSubscription()
@@ -188,13 +189,7 @@ const handleCheckout = async () => {
 
   try {
     const res = await api.checkoutBilling(selectedMonths.value, autoRenew.value)
-    pendingOrder.value = { order_id: res.order_id, amount: res.amount, mock: res.mock }
-
-    if (res.mock) {
-      mockPanelOpen.value = true
-      pollStatus(res.order_id)
-      return
-    }
+    pendingOrder.value = { order_id: res.order_id, amount: res.amount }
 
     await loadSnap()
     if (!window.snap?.pay) {
@@ -228,37 +223,19 @@ const handleCheckout = async () => {
   }
 }
 
-const simulatePayment = async (status) => {
-  if (!pendingOrder.value?.order_id) return
-  try {
-    await api.simulateBilling(pendingOrder.value.order_id, status)
-    await pollStatus(pendingOrder.value.order_id)
-  } catch (err) {
-    errorMessage.value = err?.message || 'Gagal mensimulasikan pembayaran.'
-  }
-}
-
-const startTrial = async () => {
+const startTrial = () => {
   if (!isLoggedIn.value) {
     router.push({ path: '/login', query: { redirect: '/pricing' } })
     return
   }
-  if (!window.confirm(`Mulai masa coba Premium ${trialDays.value} hari? Masa coba hanya bisa diklaim sekali.`)) {
-    return
-  }
-
   isStartingTrial.value = true
-  errorMessage.value = ''
-  try {
-    const res = await api.startPremiumTrial()
-    auth.updateUser(res.user)
-    await loadSubscription()
-    showToast(res.message || 'Masa coba Premium dimulai', 'success')
-  } catch (err) {
-    errorMessage.value = err?.message || 'Gagal memulai masa coba Premium.'
-  } finally {
+  openTrialOffer({
+    onStarted: async () => {
+      await loadSubscription()
+    },
+  }).finally(() => {
     isStartingTrial.value = false
-  }
+  })
 }
 
 onMounted(loadAll)
@@ -271,7 +248,7 @@ onUnmounted(stopPolling)
       <div class="text-center">
         <span class="inline-flex items-center gap-1.5 rounded-chip border border-edge bg-bay px-2.5 py-1 text-xs text-mist">
           <ShieldCheck class="h-3.5 w-3.5" />
-          Pembayaran sandbox Midtrans
+          Pembayaran Terverifikasi
         </span>
         <h1 class="mt-4 font-barlow text-3xl font-semibold tracking-tight text-ink sm:text-4xl">
           Pilih paket VisuMatch
@@ -385,7 +362,7 @@ onUnmounted(stopPolling)
             {{ errorMessage }}
           </div>
 
-          <div v-if="pendingOrder && !mockPanelOpen" class="mt-4 rounded-sm border border-ochre/40 bg-ochre/10 px-3 py-2 text-xs text-ochre">
+          <div v-if="pendingOrder" class="mt-4 rounded-sm border border-ochre/40 bg-ochre/10 px-3 py-2 text-xs text-ochre">
             Menunggu konfirmasi pembayaran untuk order {{ pendingOrder.order_id }}...
           </div>
 
@@ -424,74 +401,6 @@ onUnmounted(stopPolling)
       <div class="mt-6 rounded-sm border border-edge bg-bay px-4 py-3 text-xs text-mist">
         Semua pembayaran diproses Midtrans dalam mode sandbox (tidak ada uang asli). Status Premium hanya aktif
         setelah notifikasi pembayaran valid diterima server.
-      </div>
-    </div>
-
-    <!-- Panel simulasi pembayaran (mode mock) -->
-    <div
-      v-if="mockPanelOpen"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="mock-payment-title"
-    >
-      <div class="w-full max-w-md rounded-sm border border-edge bg-bay p-6 text-ink">
-        <div class="mb-4 flex items-start justify-between gap-3 border-b border-edge pb-4">
-          <div>
-            <h2 id="mock-payment-title" class="font-barlow text-xl font-semibold text-ink">Simulasi pembayaran</h2>
-            <p class="mt-1 text-xs text-mist">
-              Mode MIDTRANS_MOCK aktif. Tidak ada transaksi nyata.
-            </p>
-          </div>
-          <button
-            type="button"
-            class="flex h-8 w-8 items-center justify-center rounded-sm text-mist hover:text-ink"
-            aria-label="Tutup simulasi"
-            @click="mockPanelOpen = false"
-          >
-            <X class="h-5 w-5" />
-          </button>
-        </div>
-
-        <dl class="space-y-2 text-sm">
-          <div class="flex items-center justify-between gap-3">
-            <dt class="text-mist">Order</dt>
-            <dd class="font-mono text-xs text-ink">{{ pendingOrder?.order_id }}</dd>
-          </div>
-          <div class="flex items-center justify-between gap-3">
-            <dt class="text-mist">Jumlah</dt>
-            <dd class="text-ink">{{ formatRupiah(pendingOrder?.amount) }}</dd>
-          </div>
-        </dl>
-
-        <p v-if="errorMessage" class="mt-3 text-sm text-signal">{{ errorMessage }}</p>
-
-        <div class="mt-5 space-y-2">
-          <button
-            type="button"
-            class="flex h-[44px] w-full items-center justify-center gap-2 rounded-sm border border-brand/50 bg-brand text-sm font-semibold text-deep transition-colors hover:brightness-110"
-            @click="simulatePayment('settlement')"
-          >
-            <Check class="h-4 w-4" />
-            Simulasikan pembayaran sukses
-          </button>
-          <button
-            type="button"
-            class="flex h-[44px] w-full items-center justify-center gap-2 rounded-sm border border-signal/50 bg-signal/10 text-sm font-medium text-signal transition-colors hover:bg-signal/20"
-            @click="simulatePayment('deny')"
-          >
-            <X class="h-4 w-4" />
-            Simulasikan pembayaran gagal
-          </button>
-          <button
-            type="button"
-            class="flex h-[44px] w-full items-center justify-center gap-2 rounded-sm border border-edge bg-well text-sm font-medium text-mist transition-colors hover:text-ink"
-            @click="simulatePayment('expire')"
-          >
-            <Clock3 class="h-4 w-4" />
-            Simulasikan kedaluwarsa
-          </button>
-        </div>
       </div>
     </div>
   </div>

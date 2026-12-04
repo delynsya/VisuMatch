@@ -18,7 +18,6 @@ import {
 import { uploadARollHandler, streamARollHandler } from '../controllers/uploadController.js';
 import {
   getPipelineStatusHandler,
-  manualTranscribeHandler,
   manualExtractKeywordsHandler,
   manualFetchBrollHandler,
   manualSyncTimelineHandler,
@@ -46,6 +45,7 @@ import {
   getAvatarHandler,
   changePasswordHandler,
   logoutAllHandler,
+  verifyCurrentEmailHandler,
   requestEmailChangeHandler,
   verifyEmailChangeHandler,
   cancelEmailChangeHandler,
@@ -67,10 +67,12 @@ import {
   getBillingConfigHandler,
   checkoutHandler,
   startTrialHandler,
+  getTrialEligibilityHandler,
   listTransactionsHandler,
   getTransactionHandler,
   notificationHandler,
-  devSimulateHandler,
+  syncTransactionHandler,
+  cancelTransactionHandler,
 } from '../controllers/billingController.js';
 import { authenticate, authorizeRole, checkProjectOwnership } from '../middlewares/auth.js';
 import { registerAiBrollRoutes } from './aiBrollRoutes.js';
@@ -144,15 +146,19 @@ export async function appRoutes(app: FastifyInstance) {
                 properties: {
                   user_id: { type: 'number' },
                   username: { type: 'string' },
-                  email: { type: 'string' },
+                  masked_email: { type: ['string', 'null'] },
+                  masked_pending_email: { type: ['string', 'null'] },
                   role: { type: 'string' },
                   plan: { type: 'string' },
                   plan_expires_at: { type: ['string', 'null'] },
                   avatar_updated_at: { type: ['string', 'null'] },
-                  pending_email: { type: ['string', 'null'] },
                   has_pending_email: { type: 'boolean' },
                   auto_renew: { type: 'boolean' },
+                  trial_used: { type: 'boolean' },
                   trial_used_at: { type: ['string', 'null'] },
+                  trial_started_at: { type: ['string', 'null'] },
+                  trial_ends_at: { type: ['string', 'null'] },
+                  ever_purchased: { type: 'boolean' },
                 },
               },
             },
@@ -228,15 +234,19 @@ export async function appRoutes(app: FastifyInstance) {
                 properties: {
                   user_id: { type: 'number' },
                   username: { type: 'string' },
-                  email: { type: 'string' },
+                  masked_email: { type: ['string', 'null'] },
+                  masked_pending_email: { type: ['string', 'null'] },
                   role: { type: 'string' },
                   plan: { type: 'string' },
                   plan_expires_at: { type: ['string', 'null'] },
                   avatar_updated_at: { type: ['string', 'null'] },
-                  pending_email: { type: ['string', 'null'] },
                   has_pending_email: { type: 'boolean' },
                   auto_renew: { type: 'boolean' },
+                  trial_used: { type: 'boolean' },
                   trial_used_at: { type: ['string', 'null'] },
+                  trial_started_at: { type: ['string', 'null'] },
+                  trial_ends_at: { type: ['string', 'null'] },
+                  ever_purchased: { type: 'boolean' },
                 },
               },
             },
@@ -265,15 +275,19 @@ export async function appRoutes(app: FastifyInstance) {
                 properties: {
                   user_id: { type: 'number' },
                   username: { type: 'string' },
-                  email: { type: 'string' },
+                  masked_email: { type: ['string', 'null'] },
+                  masked_pending_email: { type: ['string', 'null'] },
                   role: { type: 'string' },
                   plan: { type: 'string' },
                   plan_expires_at: { type: ['string', 'null'] },
                   avatar_updated_at: { type: ['string', 'null'] },
-                  pending_email: { type: ['string', 'null'] },
                   has_pending_email: { type: 'boolean' },
                   auto_renew: { type: 'boolean' },
+                  trial_used: { type: 'boolean' },
                   trial_used_at: { type: ['string', 'null'] },
+                  trial_started_at: { type: ['string', 'null'] },
+                  trial_ends_at: { type: ['string', 'null'] },
+                  ever_purchased: { type: 'boolean' },
                   created_at: { type: 'string' },
                 },
               },
@@ -320,6 +334,14 @@ export async function appRoutes(app: FastifyInstance) {
   );
   app.post('/auth/logout-all', { preHandler: [authenticate] }, logoutAllHandler);
   app.post(
+    '/auth/change-email/verify-current',
+    {
+      preHandler: [authenticate],
+      config: { rateLimit: { max: 10, timeWindow: '1 hour' } },
+    },
+    verifyCurrentEmailHandler,
+  );
+  app.post(
     '/auth/change-email/request',
     {
       preHandler: [authenticate],
@@ -362,6 +384,11 @@ export async function appRoutes(app: FastifyInstance) {
     },
     checkoutHandler,
   );
+  app.get(
+    '/billing/trial/eligibility',
+    { preHandler: [authenticate, authorizeRole(['Creator'])] },
+    getTrialEligibilityHandler,
+  );
   app.post(
     '/billing/trial',
     {
@@ -382,13 +409,22 @@ export async function appRoutes(app: FastifyInstance) {
   );
   // Webhook publik dari Midtrans; keamanan lewat verifikasi signature.
   app.post('/billing/notification', notificationHandler);
+  // Fallback polling saat webhook tidak bisa menjangkau localhost.
   app.post(
-    '/billing/dev/simulate',
+    '/billing/transactions/:orderId/sync',
     {
       preHandler: [authenticate, authorizeRole(['Creator'])],
-      config: { rateLimit: { max: 60, timeWindow: '1 hour' } },
+      config: { rateLimit: { max: 120, timeWindow: '1 hour' } },
     },
-    devSimulateHandler,
+    syncTransactionHandler,
+  );
+  app.post(
+    '/billing/transactions/:orderId/cancel',
+    {
+      preHandler: [authenticate, authorizeRole(['Creator'])],
+      config: { rateLimit: { max: 30, timeWindow: '1 hour' } },
+    },
+    cancelTransactionHandler,
   );
 
   // Projects (Creator Only)
@@ -526,7 +562,6 @@ export async function appRoutes(app: FastifyInstance) {
 
   // Pipeline Status & Manual stages (Creator Only)
   app.get('/projects/:id/pipeline-status', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, getPipelineStatusHandler);
-  app.post('/projects/:id/transcribe', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, manualTranscribeHandler);
   app.post('/projects/:id/keywords/extract', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, manualExtractKeywordsHandler);
   app.post('/projects/:id/broll/fetch', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, manualFetchBrollHandler);
   app.post('/projects/:id/timeline/sync', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, manualSyncTimelineHandler);

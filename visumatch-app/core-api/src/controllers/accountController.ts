@@ -11,6 +11,7 @@ import { AppError } from '../utils/errors.js';
 import {
   updateProfileSchema,
   changePasswordSchema,
+  changeEmailCurrentSchema,
   changeEmailRequestSchema,
   changeEmailVerifySchema,
   deleteAccountSchema,
@@ -20,7 +21,12 @@ import {
   serializeUser,
   effectivePlan,
 } from './authController.js';
-import { getQuotaForUser, daysUntil, planLimits } from '../services/subscriptionService.js';
+import {
+  getQuotaForUser,
+  daysUntil,
+  planLimits,
+  trialEligibility,
+} from '../services/subscriptionService.js';
 
 const AVATAR_DIR = path.join(config.storageRoot, 'avatars');
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
@@ -306,6 +312,77 @@ export async function logoutAllHandler(request: FastifyRequest, reply: FastifyRe
 // Ganti email
 // ==========================================
 
+// Generic message so a wrong guess never reveals the real address.
+const EMAIL_MISMATCH_MESSAGE = 'Email saat ini tidak cocok.';
+const EMAIL_MISMATCH_WINDOW_MS = 15 * 60 * 1000;
+const EMAIL_MISMATCH_MAX = 5;
+const emailMismatchAttempts = new Map<number, number[]>();
+
+function assertEmailAttemptsAllowed(userId: number): void {
+  const now = Date.now();
+  const recent = (emailMismatchAttempts.get(userId) || []).filter(
+    (timestamp) => now - timestamp < EMAIL_MISMATCH_WINDOW_MS,
+  );
+  if (recent.length >= EMAIL_MISMATCH_MAX) {
+    emailMismatchAttempts.set(userId, recent);
+    throw new AppError(
+      429,
+      'EMAIL_ATTEMPT_LIMIT',
+      'Terlalu banyak percobaan. Coba lagi beberapa saat lagi.',
+    );
+  }
+  emailMismatchAttempts.set(userId, recent);
+}
+
+function recordEmailMismatch(userId: number): void {
+  const now = Date.now();
+  const recent = (emailMismatchAttempts.get(userId) || []).filter(
+    (timestamp) => now - timestamp < EMAIL_MISMATCH_WINDOW_MS,
+  );
+  recent.push(now);
+  emailMismatchAttempts.set(userId, recent);
+}
+
+function clearEmailMismatch(userId: number): void {
+  emailMismatchAttempts.delete(userId);
+}
+
+function isCurrentEmailMatch(
+  storedEmail: string | null,
+  candidate: string,
+): boolean {
+  if (!storedEmail) return false;
+  return storedEmail.trim().toLowerCase() === candidate.trim().toLowerCase();
+}
+
+export async function verifyCurrentEmailHandler(request: FastifyRequest, reply: FastifyReply) {
+  const current = requireUser(request);
+
+  const parseResult = changeEmailCurrentSchema.safeParse(request.body);
+  if (!parseResult.success) {
+    throw parseResult.error;
+  }
+
+  const user = await prisma.users.findUnique({
+    where: { user_id: current.userId },
+    select: { user_id: true, email: true },
+  });
+  if (!user) {
+    throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
+  }
+
+  assertEmailAttemptsAllowed(user.user_id);
+
+  if (!isCurrentEmailMatch(user.email, parseResult.data.current_email)) {
+    recordEmailMismatch(user.user_id);
+    throw new AppError(400, 'EMAIL_MISMATCH', EMAIL_MISMATCH_MESSAGE);
+  }
+
+  clearEmailMismatch(user.user_id);
+
+  return reply.send({ valid: true });
+}
+
 export async function requestEmailChangeHandler(request: FastifyRequest, reply: FastifyReply) {
   const current = requireUser(request);
 
@@ -314,12 +391,21 @@ export async function requestEmailChangeHandler(request: FastifyRequest, reply: 
     throw parseResult.error;
   }
 
-  const newEmail = parseResult.data.new_email;
+  const { current_email: currentEmail, new_email: newEmail } = parseResult.data;
 
   const user = await prisma.users.findUnique({ where: { user_id: current.userId } });
   if (!user) {
     throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
   }
+
+  // Re-check the typed current email so the new address is only accepted once
+  // the user has proven they know the account's current email.
+  assertEmailAttemptsAllowed(user.user_id);
+  if (!isCurrentEmailMatch(user.email, currentEmail)) {
+    recordEmailMismatch(user.user_id);
+    throw new AppError(400, 'EMAIL_MISMATCH', EMAIL_MISMATCH_MESSAGE);
+  }
+  clearEmailMismatch(user.user_id);
 
   if (user.email && user.email.toLowerCase() === newEmail.toLowerCase()) {
     throw new AppError(422, 'EMAIL_UNCHANGED', 'Email baru sama dengan email saat ini');
@@ -500,7 +586,11 @@ export async function getSubscriptionHandler(request: FastifyRequest, reply: Fas
       plan: true,
       plan_expires_at: true,
       auto_renew: true,
+      trial_used: true,
       trial_used_at: true,
+      trial_started_at: true,
+      trial_ends_at: true,
+      ever_purchased: true,
       premium_expiry_notified_at: true,
     },
   });
@@ -512,6 +602,7 @@ export async function getSubscriptionHandler(request: FastifyRequest, reply: Fas
   const expiresAt = user.plan_expires_at ? new Date(user.plan_expires_at) : null;
   const daysRemaining = plan === 'premium' ? daysUntil(expiresAt) : null;
   const quota = await getQuotaForUser(current.userId);
+  const trial = trialEligibility(user);
 
   return reply.send({
     plan,
@@ -521,7 +612,8 @@ export async function getSubscriptionHandler(request: FastifyRequest, reply: Fas
     days_remaining: daysRemaining,
     is_lifetime: user.plan === 'premium' && !user.plan_expires_at,
     auto_renew: user.auto_renew,
-    trial_available: !user.trial_used_at && plan === 'free',
+    trial_available: trial.eligible,
+    trial,
     expiry_soon: plan === 'premium' && daysRemaining !== null && daysRemaining <= config.expiryReminderDays,
     limits: planLimits()[plan],
     quota,

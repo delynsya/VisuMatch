@@ -5,6 +5,14 @@ import { dynamicExternalSearchProvider } from '../integrations/externalSearchPro
 import { AppError } from '../utils/errors.js';
 import { patchTimelineSchema, regenerateTimelineSchema, localAssetTimelineSchema } from '../schemas/index.js';
 import { decrypt } from '../utils/crypto.js';
+import {
+  buildBroadenedQueries,
+  hasUsableTags,
+  rankBrollResults,
+  MIN_RELEVANCE_SCORE,
+  MIN_ACCEPTABLE_SCORE,
+} from '../services/brollRelevance.js';
+import type { BRollSearchResult } from '../integrations/pexelsClient.js';
 
 export async function getTimelineHandler(request: FastifyRequest, reply: FastifyReply) {
   const { id } = request.params as { id: string };
@@ -135,6 +143,38 @@ export async function regenerateTimelineHandler(request: FastifyRequest, reply: 
     throw new AppError(403, 'FORBIDDEN', 'You do not have access to this timeline item');
   }
 
+  const directPreviewUrl = parseResult.data.preview_url;
+  if (directPreviewUrl) {
+    const directQuery =
+      (parseResult.data.search_query || parseResult.data.keyword || 'b-roll').trim().slice(0, 100);
+    const newBRoll = await prisma.external_BRoll.create({
+      data: {
+        source_url: directPreviewUrl.slice(0, 500),
+        provider: parseResult.data.provider || 'pixabay',
+        search_query: directQuery,
+        external_id: parseResult.data.external_id
+          ? String(parseResult.data.external_id).slice(0, 100)
+          : null,
+        tags:
+          Array.isArray(parseResult.data.tags) && parseResult.data.tags.length > 0
+            ? parseResult.data.tags.join(', ').slice(0, 2000)
+            : null,
+      },
+    });
+
+    const updated = await prisma.timeline_EDL.update({
+      where: { edl_id: edlItemId },
+      data: { b_roll_id: newBRoll.b_roll_id, asset_id: null },
+      include: { b_roll: true, asset: true },
+    });
+
+    return reply.send({
+      message: 'Timeline clip replaced with selected alternative',
+      keyword: directQuery,
+      timeline_item: updated,
+    });
+  }
+
   let searchQuery = parseResult.data.keyword;
 
   if (!searchQuery) {
@@ -167,24 +207,70 @@ export async function regenerateTimelineHandler(request: FastifyRequest, reply: 
     searchQuery = alt.search_query_en || alt.keyword;
   }
 
-  // Search active external provider with new keyword
-  let results;
-  try {
-    results = await dynamicExternalSearchProvider.search(searchQuery, 1, 5, 'landscape');
-  } catch (err) {
-    throw new AppError(500, 'PROVIDER_ERROR', 'Failed to search video provider');
+  // Search active external provider, scoring every hit against its Pixabay tags.
+  const queries = [searchQuery, ...buildBroadenedQueries(searchQuery)].slice(0, 5);
+  let chosen: BRollSearchResult | null = null;
+  let usedQuery = searchQuery;
+  let usedScore = 0;
+  let bestOverall: { result: BRollSearchResult; score: number; query: string } | null = null;
+
+  for (const query of queries) {
+    let results: BRollSearchResult[] = [];
+    try {
+      results = await dynamicExternalSearchProvider.search(query, 1, 6, 'landscape');
+    } catch (err) {
+      if (query === searchQuery) {
+        throw new AppError(500, 'PROVIDER_ERROR', 'Failed to search video provider');
+      }
+      break;
+    }
+
+    if (!results || results.length === 0) continue;
+
+    if (!hasUsableTags(results)) {
+      chosen = results[0];
+      usedQuery = query;
+      break;
+    }
+
+    const best = rankBrollResults(query, results)[0];
+    if (!best) continue;
+
+    if (!bestOverall || best.score > bestOverall.score) {
+      bestOverall = { result: best.result, score: best.score, query };
+    }
+    if (best.score >= MIN_RELEVANCE_SCORE) {
+      chosen = best.result;
+      usedQuery = query;
+      usedScore = best.score;
+      break;
+    }
   }
 
-  if (!results || results.length === 0) {
-    throw new AppError(404, 'VIDEO_NOT_FOUND', 'Video kosong untuk kata kunci tersebut');
+  if (!chosen && bestOverall && bestOverall.score >= MIN_ACCEPTABLE_SCORE) {
+    chosen = bestOverall.result;
+    usedQuery = bestOverall.query;
+    usedScore = bestOverall.score;
   }
 
-  const chosen = results[0];
+  if (!chosen) {
+    throw new AppError(
+      404,
+      'VIDEO_NOT_FOUND',
+      'Tidak ada video yang relevan untuk kata kunci tersebut. Coba kata kunci lain.',
+    );
+  }
+
   const newBRoll = await prisma.external_BRoll.create({
     data: {
       source_url: chosen.preview_url,
       provider: chosen.provider || 'pexels',
-      search_query: searchQuery.slice(0, 100),
+      search_query: usedQuery.slice(0, 100),
+      external_id: chosen.id ? String(chosen.id).slice(0, 100) : null,
+      tags:
+        Array.isArray(chosen.tags) && chosen.tags.length > 0
+          ? chosen.tags.join(', ').slice(0, 2000)
+          : null,
     },
   });
 
@@ -202,7 +288,8 @@ export async function regenerateTimelineHandler(request: FastifyRequest, reply: 
 
   return reply.send({
     message: 'Timeline clip regenerated successfully',
-    keyword: searchQuery,
+    keyword: usedQuery,
+    relevance_score: usedScore,
     timeline_item: updated,
   });
 }

@@ -77,7 +77,8 @@ Semua endpoint memakai `authenticate`. Endpoint bertanda Creator juga memakai `a
 - `GET /auth/me/avatar?token=<jwt>` - Stream avatar milik user yang login (dipakai `<img>`).
 - `POST /auth/change-password` - Body `{ current_password, new_password }`; validasi kekuatan (min 8, huruf+angka), rate limit 5/jam. Menaikkan `token_version` dan mengembalikan token baru; sesi lain otomatis logout.
 - `POST /auth/logout-all` - Keluarkan semua perangkat dengan menaikkan `token_version`.
-- `POST /auth/change-email/request` - Body `{ new_email }`; kirim OTP 6 digit ke email baru, rate limit 5/jam + jeda 60 detik. Email baru disimpan sementara di `pending_email`.
+- `POST /auth/change-email/verify-current` - Body `{ current_email }`; memverifikasi email akun yang diketik user. Jika tidak cocok, respons generik `EMAIL_MISMATCH` tanpa membocorkan email asli. Rate limit 10/jam + batas percobaan salah per user.
+- `POST /auth/change-email/request` - Body `{ current_email, new_email }`; verifikasi ulang `current_email` lalu kirim OTP 6 digit ke email baru. Rate limit 5/jam + jeda 60 detik. Email baru disimpan sementara di `pending_email`.
 - `POST /auth/change-email/verify` - Body `{ code }`; verifikasi OTP `purpose='change_email'`, lalu terapkan email baru dan naikkan `token_version`.
 - `DELETE /auth/change-email` - Batalkan permintaan ganti email.
 - `GET /auth/subscription` - Plan efektif (`free`/`premium`), `plan_expires_at`, `days_remaining`, `is_lifetime`.
@@ -86,6 +87,7 @@ Semua endpoint memakai `authenticate`. Endpoint bertanda Creator juga memakai `a
 - `DELETE /auth/account` (Creator) - Body `{ password }`; hapus semua project + file terkait, lalu soft-delete akun (`is_active=false`, anonimisasi username/email). Admin tidak diizinkan.
 
 Catatan keamanan:
+- Respons user (`/auth/me`, login, dll.) hanya mengirim `masked_email`/`masked_pending_email`, bukan alamat email lengkap.
 - `authenticate` memeriksa `token_version` dan `is_active`, sehingga token lama otomatis tidak berlaku setelah ganti password, ganti email, logout-all, atau hapus akun.
 - Plan kedaluwarsa (`plan_expires_at` lampau) diperlakukan sebagai `free`, termasuk pada endpoint export.
 
@@ -97,10 +99,11 @@ Plan:
 
 Konfigurasi (`core-api/.env`):
 ```env
-MIDTRANS_MOCK=true
+# Pembayaran Midtrans Snap asli (tidak ada mode simulasi)
+MIDTRANS_MOCK=false
 MIDTRANS_MODE=sandbox
-MIDTRANS_SERVER_KEY=
-MIDTRANS_CLIENT_KEY=
+MIDTRANS_SERVER_KEY=SB-Mid-server-xxxx
+MIDTRANS_CLIENT_KEY=SB-Mid-client-xxxx
 MIDTRANS_SNAP_URL=https://app.sandbox.midtrans.com/snap/snap.js
 MIDTRANS_API_BASE=https://api.sandbox.midtrans.com
 MIDTRANS_SNAP_BASE=https://app.sandbox.midtrans.com
@@ -118,21 +121,48 @@ EXPIRY_REMINDER_DAYS=3
 Catatan keamanan:
 - `MIDTRANS_SERVER_KEY` hanya dipakai di backend dan tidak pernah dikirim ke frontend.
 - `MIDTRANS_CLIENT_KEY` dikirim ke frontend lewat `GET /billing/config` setelah login (tidak di-hardcode di source).
-- `MIDTRANS_MOCK=true` (default dev) membuat checkout memakai token palsu dan menyediakan endpoint simulasi. Set `MIDTRANS_MOCK=false` dan isi key sandbox untuk uji Snap asli.
+- Nominal selalu dihitung di server dari `PREMIUM_PACKAGES`; nilai dari frontend diabaikan.
+
+### Webhook Midtrans di localhost (ngrok / cloudflared)
+
+Midtrans tidak bisa menjangkau `localhost`, jadi untuk menguji notifikasi sungguhan buka tunnel:
+
+```powershell
+# Opsi 1: ngrok
+ngrok http 3000
+# contoh URL publik: https://abcd-1234.ngrok-free.app
+
+# Opsi 2: cloudflared
+cloudflared tunnel --url http://localhost:3000
+# contoh URL publik: https://random-words.trycloudflare.com
+```
+
+Lalu di dashboard **Midtrans Sandbox** → **Settings → Payment → Notification URL**, isi:
+
+```
+https://<url-tunnel>/api/v1/billing/notification
+```
+
+Simpan. Setiap perubahan status transaksi (settlement/pending/expire/cancel) akan dikirim ke URL itu. Karena `MIDTRANS_VERIFY_STATUS=true`, server juga menarik ulang status dari Core API sebelum mengaktifkan plan.
+
+Jika webhook tidak tersedia (mis. tanpa tunnel), frontend tetap memakai fallback `POST /billing/transactions/:orderId/sync` saat popup Snap ditutup / polling, yang membaca status langsung dari Core API.
 
 Endpoint:
 - `GET /billing/plans` (publik) - daftar paket, harga, trial, dan batas plan.
-- `GET /billing/config` (auth) - `client_key`, `snap_url`, `is_sandbox`, `mock`.
-- `POST /billing/checkout` (Creator) - Body `{ months: 1|2|3, auto_renew: boolean }`; membuat transaksi pending + Snap token.
-- `POST /billing/trial` (Creator) - Klaim trial Premium 7 hari (sekali per akun).
+- `GET /billing/config` (auth) - `client_key`, `snap_url`, `is_sandbox`, `configured`.
+- `POST /billing/checkout` (Creator) - Body `{ months: 1|2|3, auto_renew: boolean }`; membuat transaksi pending + Snap token. Harga dari server.
+- `GET /billing/trial/eligibility` (Creator) - `{ eligible, offer_upgrade, trial_days, trial_used, ever_purchased, trial_ends_at, trial_active }`.
+- `POST /billing/trial` (Creator) - Klaim trial Premium sekali per akun. Ditolak bila `trial_used`/`ever_purchased`/sudah premium.
 - `GET /billing/transactions` (Creator) - Riwayat pembayaran.
-- `GET /billing/transactions/:orderId` (Creator) - Status satu transaksi (polling).
+- `GET /billing/transactions/:orderId` (Creator) - Status satu transaksi dari database.
+- `POST /billing/transactions/:orderId/sync` (Creator) - Tarik status terbaru dari Midtrans Core API (fallback webhook).
 - `POST /billing/notification` (publik) - Webhook Midtrans; verifikasi `signature_key` SHA512 + kecocokan nominal. Plan hanya berubah setelah status `settlement`/`capture` valid.
-- `POST /billing/dev/simulate` (dev + mock) - Simulasi notifikasi pembayaran.
 
 Perilaku:
+- Plan efektif = Premium berbayar **atau** trial aktif (`plan=premium` dengan `plan_expires_at` di masa depan). Dipakai untuk ekspor 1080p dan watermark.
+- Trial menyimpan `trial_used`, `trial_started_at`, `trial_ends_at`; pembelian berbayar menandai `ever_purchased=true`.
 - Auto-renew berupa invoice pengingat otomatis, bukan penagihan diam-diam. Saat H-3 job periodik membuat transaksi renewal pending + email.
-- Premium kedaluwarsa otomatis kembali ke Free lewat job periodik dan `effectivePlan()`.
+- Premium/trial kedaluwarsa otomatis kembali ke Free lewat job periodik dan `effectivePlan()`.
 - Tombol batal langganan hanya mematikan auto-renew; Premium tetap aktif sampai `plan_expires_at`.
 
 ### Projects
@@ -149,7 +179,6 @@ Perilaku:
   3. **Fetch B-Roll** -> mencari klip stock video dari provider aktif (`pexels` / `pixabay`, memprioritaskan Pexels jika keduanya aktif dengan fallback ke Pixabay) sesuai keyword -> simpan `External_BRoll`
   4. **Sync Timeline** -> sinkronisasi timestamp ke track V2 `Timeline_EDL`
 - `GET /projects/:id/pipeline-status` - Polling status pipeline (idle, processing, completed, failed)
-- `POST /projects/:id/transcribe` - Trigger transcribe manual
 - `POST /projects/:id/keywords/extract` - Trigger ekstraksi keyword manual
 - `POST /projects/:id/broll/fetch` - Trigger fetch B-Roll manual
 - `POST /projects/:id/timeline/sync` - Trigger sync timeline manual

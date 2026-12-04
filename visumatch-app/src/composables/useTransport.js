@@ -301,11 +301,6 @@ export function useTransport({
     bindArollVideo(element)
     if (hasAudioAroll.value) return
 
-    if (activeBroll.value) {
-      if (!element.paused) element.pause()
-      return
-    }
-
     if (
       element.readyState >= 1 &&
       Math.abs(element.currentTime - currentTime.value) > 0.35
@@ -395,9 +390,7 @@ export function useTransport({
       return
     }
 
-    syncBroll()
     syncArollVideo()
-    updateOpacity()
     if (!graph.isReady()) applyFallbackGain()
   }
 
@@ -430,10 +423,8 @@ export function useTransport({
     }
     isPlaying.value = true
     startMasterAt(currentTime.value, true)
-    syncBroll()
     syncArollVideo()
     scheduleGain()
-    updateOpacity()
     startLoop()
   }
 
@@ -470,10 +461,8 @@ export function useTransport({
     const target = clamp(Number(time) || 0, 0, duration.value || 0)
     currentTime.value = target
     startMasterAt(target, isPlaying.value)
-    syncBroll()
     syncArollVideo()
     scheduleGain()
-    updateOpacity()
   }
 
   const rewind = () => seek(0)
@@ -481,9 +470,7 @@ export function useTransport({
   const refresh = () => {
     scheduleGain()
     if (!isPlaying.value) {
-      syncBroll()
       syncArollVideo()
-      updateOpacity()
     }
   }
 

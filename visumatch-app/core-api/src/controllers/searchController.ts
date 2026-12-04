@@ -130,6 +130,11 @@ export async function addTimelineFromSearchHandler(request: FastifyRequest, repl
         source_url: data.preview_url || '',
         provider: resolvedProvider,
         search_query: data.q || '',
+        external_id: data.external_id ? String(data.external_id).slice(0, 100) : null,
+        tags:
+          Array.isArray(data.tags) && data.tags.length > 0
+            ? data.tags.join(', ').slice(0, 2000)
+            : null,
       },
     });
     bRollId = externalBRoll.b_roll_id;

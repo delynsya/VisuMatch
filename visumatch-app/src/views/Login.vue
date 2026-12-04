@@ -4,9 +4,11 @@ import { useRouter, RouterLink } from 'vue-router'
 import { useAuth } from '../stores/auth'
 import { showToast } from '../toast'
 import { api } from '../api'
+import { useTrialOffer } from '../composables/useTrialOffer'
 
 const router = useRouter()
 const auth = useAuth()
+const { offerAfterLogin } = useTrialOffer()
 
 const identifier = ref('') // username or email
 const password = ref('')
@@ -33,6 +35,8 @@ const handleLogin = async () => {
       router.push('/admin')
     } else {
       router.push('/dashboard')
+      // Offer the one-time Premium trial on every fresh login for Free users.
+      void offerAfterLogin()
     }
   } catch (err) {
     const errCode = err?.data?.error?.code
