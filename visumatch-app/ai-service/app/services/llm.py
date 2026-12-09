@@ -6,7 +6,12 @@ from abc import ABC, abstractmethod
 from typing import List, Optional
 from google import genai
 from google.genai import errors as genai_errors
-from app.core.errors import InvalidLLMKeyException, LLMUnavailableException
+from app.core.config import settings
+from app.core.errors import (
+    InvalidLLMKeyException,
+    LLMModelNotFoundException,
+    LLMUnavailableException,
+)
 from app.schemas.api_models import ExtractedKeyword, SegmentInput
 
 logger = logging.getLogger("ai_service.llm")
@@ -44,6 +49,15 @@ class BaseLLMService(ABC):
         pass
 
     @abstractmethod
+    async def suggest_search_keywords(
+        self,
+        query: str,
+        api_key: str,
+        timeout_seconds: float = 4.0
+    ) -> dict:
+        pass
+
+    @abstractmethod
     async def analyze_audio_context(
         self,
         song_title: Optional[str],
@@ -69,10 +83,12 @@ def _strip_json_codeblock(text: str) -> str:
 
 class GeminiLLMService(BaseLLMService):
     async def _generate_content_async(self, api_key: str, prompt: str, timeout: Optional[float] = None) -> str:
+        model = settings.LLM_MODEL
+
         def _call_gemini():
             client = genai.Client(api_key=api_key)
             response = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model=model,
                 contents=prompt,
             )
             return response.text
@@ -84,15 +100,29 @@ class GeminiLLMService(BaseLLMService):
         except asyncio.TimeoutError:
             raise LLMUnavailableException("Gemini API call timed out")
         except genai_errors.APIError as e:
+            code = getattr(e, "code", None)
+            status_text = str(getattr(e, "status", "") or "").upper()
+            message = str(getattr(e, "message", "") or str(e))
+            error_msg = message.lower()
+            # A wrong/retired model name yields 404 NOT_FOUND. Surface a clear,
+            # actionable message instead of a generic provider error.
+            if (
+                code == 404
+                or status_text == "NOT_FOUND"
+                or "not found" in error_msg
+                or "not_found" in error_msg
+            ):
+                raise LLMModelNotFoundException(model, " ".join(message.split())[:200])
             # Check for invalid key errors (401 or specific message)
-            if hasattr(e, "code") and e.code in (401, 403):
-                raise InvalidLLMKeyException(f"Invalid Gemini API Key: {str(e)}")
-            error_msg = str(e).lower()
+            if code in (401, 403):
+                raise InvalidLLMKeyException(f"Invalid Gemini API Key: {message}")
             if "api_key" in error_msg or "unauthorized" in error_msg or "permission" in error_msg:
-                raise InvalidLLMKeyException(f"Invalid Gemini API Key: {str(e)}")
-            raise LLMUnavailableException(f"Gemini API error: {str(e)}")
+                raise InvalidLLMKeyException(f"Invalid Gemini API Key: {message}")
+            raise LLMUnavailableException(f"Gemini API error: {message}")
         except Exception as e:
             error_msg = str(e).lower()
+            if "not found" in error_msg or "not_found" in error_msg:
+                raise LLMModelNotFoundException(model, " ".join(str(e).split())[:200])
             if "api key" in error_msg or "401" in error_msg or "403" in error_msg:
                 raise InvalidLLMKeyException("Invalid Gemini API Key")
             raise LLMUnavailableException(f"Unexpected LLM error: {str(e)}")
@@ -202,8 +232,11 @@ Rules:
     ) -> dict:
         prompt = f"""
 Given the search query "{query}" in '{language}':
-1. Extract the main visual subject/action tokens (discard stop words).
-2. Translate/expand into a concise English stock video search query 'search_query_en'.
+1. If the query is a person's name, celebrity, or a copyrighted film/TV character,
+   keep that name in 'search_query_en' unchanged. Do NOT replace it with a genre,
+   theme, or unrelated visual subject.
+2. Otherwise extract the main visual subject/action tokens (discard stop words).
+3. Translate/expand into a concise English stock video search query 'search_query_en'.
 Output ONLY valid JSON:
 {{
   "search_query_en": "english search phrase",
@@ -217,6 +250,52 @@ Output ONLY valid JSON:
             "search_query_en": str(data.get("search_query_en", "")).strip(),
             "tokens": [str(t).strip() for t in data.get("tokens", []) if str(t).strip()]
         }
+
+    async def suggest_search_keywords(
+        self,
+        query: str,
+        api_key: str,
+        timeout_seconds: float = 4.0
+    ) -> dict:
+        prompt = f"""
+You suggest generic English keywords for a free stock-video search.
+The user's search query is: "{query}"
+
+Rules:
+1. If the query names a real person, celebrity, or a copyrighted film/TV character, do NOT try to find that person or character. Instead suggest 4-6 concrete, generic English stock-footage search terms describing the closest visual theme (actions, objects, places, styles).
+2. If the query is already a normal visual search, suggest 4-6 related concrete English keywords that are likely to exist in free stock libraries.
+3. Every keyword must be lowercase, 1-4 words, concrete and searchable. No abstract feelings, no explanations, no film titles, no invented clips.
+4. Return ONLY a valid JSON object with no markdown code blocks:
+{{"keywords": ["keyword one", "keyword two", "keyword three", "keyword four"]}}
+"""
+        raw = await self._generate_content_async(api_key, prompt, timeout=timeout_seconds)
+        cleaned = _strip_json_codeblock(raw)
+
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            retry_prompt = f"Fix this invalid JSON and return ONLY valid JSON object with a keywords array:\n{cleaned}"
+            raw_retry = await self._generate_content_async(api_key, retry_prompt, timeout=timeout_seconds)
+            parsed = json.loads(_strip_json_codeblock(raw_retry))
+
+        raw_keywords = parsed.get("keywords", []) if isinstance(parsed, dict) else []
+        if not isinstance(raw_keywords, list):
+            raw_keywords = []
+
+        query_key = re.sub(r"[^a-z0-9\s-]", "", str(query or "").lower()).strip()
+        keywords: List[str] = []
+        seen = set()
+        for item in raw_keywords:
+            keyword = re.sub(r"[^a-zA-Z0-9\s-]", " ", str(item or "")).strip().lower()
+            keyword = re.sub(r"\s+", " ", keyword)[:40].strip()
+            if not keyword or keyword == query_key or keyword in seen:
+                continue
+            seen.add(keyword)
+            keywords.append(keyword)
+            if len(keywords) >= 6:
+                break
+
+        return {"keywords": keywords}
 
     async def analyze_audio_context(
         self,

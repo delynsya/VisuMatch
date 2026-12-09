@@ -13,6 +13,7 @@
     "prisma:seed": "tsx prisma/seed.ts",
     "admin:create": "tsx src/scripts/create-admin.ts",
     "user:delete-demo": "tsx src/scripts/delete-demo-user.ts",
+    "llm-key:set": "tsx src/scripts/set-llm-key.ts",
     "test": "vitest run"
   },
   "dependencies": {

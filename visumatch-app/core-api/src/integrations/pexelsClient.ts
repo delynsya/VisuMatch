@@ -2,10 +2,16 @@ import axios from 'axios';
 import { prisma } from '../utils/prisma.js';
 import { decrypt } from '../utils/crypto.js';
 
+export type BRollProviderId =
+  | 'pexels'
+  | 'pixabay'
+  | 'wikimedia'
+  | 'internet_archive';
+
 export interface BRollSearchResult {
   id: string;
   source: 'external' | 'internal';
-  provider: 'pexels' | 'pixabay' | null;
+  provider: BRollProviderId | null;
   title: string;
   thumbnail_url: string;
   preview_url: string;

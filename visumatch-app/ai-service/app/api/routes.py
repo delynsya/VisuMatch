@@ -1,4 +1,5 @@
 import logging
+import time
 from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Depends, Header
@@ -15,6 +16,8 @@ from app.schemas.api_models import (
     ExtractedKeyword,
     KeywordExtractRequest,
     KeywordExtractResponse,
+    KeywordSuggestionRequest,
+    KeywordSuggestionResponse,
     QueryNormalizeRequest,
     QueryNormalizeResponse,
     SuggestAlternativeRequest,
@@ -154,6 +157,52 @@ async def normalize_query_endpoint(
     )
 
 
+@router.post("/query/suggest-keywords", response_model=KeywordSuggestionResponse)
+async def suggest_keywords_endpoint(
+    req: KeywordSuggestionRequest,
+    x_llm_api_key: Optional[str] = Header(default=None, alias="X-LLM-Api-Key")
+):
+    """Suggest 4-6 concrete generic English keywords for a stock search.
+
+    Used when a manual/AI keyword returns no relevant clips (e.g. a celebrity
+    or copyrighted character). The endpoint never invents clips; it only
+    proposes search terms. Failures are handled by core-api as "no suggestion".
+    """
+    if not x_llm_api_key:
+        raise ServiceException(
+            status_code=400,
+            code="LLM_KEY_NOT_CONFIGURED",
+            message="LLM API key is not configured",
+        )
+
+    try:
+        result = await llm_service.suggest_search_keywords(
+            query=req.query,
+            api_key=x_llm_api_key,
+        )
+        return KeywordSuggestionResponse(source="llm", keywords=result["keywords"])
+    except InvalidLLMKeyException:
+        raise
+    except Exception as exc:
+        logger.warning("keyword suggestion failed: %s", exc)
+        raise ServiceException(
+            status_code=502,
+            code="SUGGESTION_FAILED",
+            message="Keyword suggestion is temporarily unavailable",
+        )
+
+
+def _short_error_message(exc: Exception, limit: int = 200) -> str:
+    """Return a single-line, bounded error message safe for logging/response."""
+    detail = getattr(exc, "detail", None)
+    if isinstance(detail, dict):
+        message = detail.get("error", {}).get("message") or detail
+    else:
+        message = str(exc)
+    text = " ".join(str(message).split())
+    return text[:limit]
+
+
 @router.post("/audio/context-segments", response_model=AudioContextResponse)
 async def audio_context_segments_endpoint(
     req: AudioContextRequest,
@@ -165,29 +214,22 @@ async def audio_context_segments_endpoint(
     - With an LLM key it asks Gemini for a structured JSON plan.
     - Without a key (or when the LLM fails) it falls back to a deterministic
       mood-based plan so instrumental songs still produce useful clips.
-    """
-    logger.debug(
-        "audio-context payload received: song_title=%r artist=%r genre=%r "
-        "context_hint=%r mood_hint=%r transcript_len=%s duration=%s range=%s-%s "
-        "max_clips=%s clip_len=%s-%s language=%r aspect_ratio=%r llm_key=%s",
-        req.song_title,
-        req.artist,
-        req.genre,
-        req.context_hint,
-        req.mood_hint,
-        len(req.transcript or ""),
-        req.duration,
-        req.range_start,
-        req.range_end,
-        req.max_clips,
-        req.min_clip_duration,
-        req.max_clip_duration,
-        req.language,
-        req.aspect_ratio,
-        bool(x_llm_api_key),
-    )
 
-    if x_llm_api_key:
+    Every request emits one INFO log line describing whether the key header was
+    present (length only, never the value), whether Gemini was actually called,
+    its outcome/duration, and whether the rule-based fallback was used and why.
+    """
+    started = time.perf_counter()
+    key_present = bool(x_llm_api_key)
+    key_length = len(x_llm_api_key) if x_llm_api_key else 0
+    gemini_called = False
+    gemini_result = "not_called"
+    gemini_error_type: Optional[str] = None
+    gemini_error_message: Optional[str] = None
+    fallback_reason: Optional[str] = None
+
+    if key_present:
+        gemini_called = True
         try:
             result = await llm_service.analyze_audio_context(
                 song_title=req.song_title,
@@ -206,12 +248,25 @@ async def audio_context_segments_endpoint(
                 min_clip_duration=req.min_clip_duration,
                 max_clip_duration=req.max_clip_duration,
             )
-            return AudioContextResponse(source="llm", **result)
-        except InvalidLLMKeyException:
-            raise
-        except Exception:
-            # LLM unavailable / rate limited -> graceful fallback
-            pass
+            duration_ms = (time.perf_counter() - started) * 1000
+            logger.info(
+                "audio-context request: key_present=%s key_length=%d gemini_called=%s "
+                "gemini_result=success duration_ms=%.0f keyword_source=gemini fallback_used=False",
+                key_present,
+                key_length,
+                gemini_called,
+                duration_ms,
+            )
+            return AudioContextResponse(source="llm", keyword_source="gemini", **result)
+        except Exception as exc:
+            # Any LLM failure (invalid key, wrong model, timeout, bad JSON) is
+            # degraded to the rule-based fallback so generation still works.
+            gemini_result = "error"
+            gemini_error_type = type(exc).__name__
+            gemini_error_message = _short_error_message(exc)
+            fallback_reason = f"{gemini_error_type}: {gemini_error_message}"
+    else:
+        fallback_reason = "Header X-LLM-Api-Key tidak ada"
 
     fallback = build_fallback_plan(
         song_title=req.song_title,
@@ -227,9 +282,23 @@ async def audio_context_segments_endpoint(
         min_clip_duration=req.min_clip_duration,
         max_clip_duration=req.max_clip_duration,
     )
-    logger.debug(
-        "audio-context fallback plan active: mood=%r queries=%r",
-        fallback.get("overall_mood"),
-        [segment.get("search_query") for segment in fallback.get("segments", [])],
+    duration_ms = (time.perf_counter() - started) * 1000
+    logger.info(
+        "audio-context request: key_present=%s key_length=%d gemini_called=%s "
+        "gemini_result=%s gemini_error_type=%s gemini_error=%r duration_ms=%.0f "
+        "keyword_source=fallback fallback_used=True fallback_reason=%r",
+        key_present,
+        key_length,
+        gemini_called,
+        gemini_result,
+        gemini_error_type,
+        gemini_error_message,
+        duration_ms,
+        fallback_reason,
     )
-    return AudioContextResponse(source="fallback", **fallback)
+    return AudioContextResponse(
+        source="fallback",
+        keyword_source="fallback",
+        fallback_reason=fallback_reason,
+        **fallback,
+    )

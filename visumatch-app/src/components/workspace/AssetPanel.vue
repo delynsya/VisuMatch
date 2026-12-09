@@ -6,18 +6,33 @@ import {
   FolderArchive,
   LoaderCircle,
   Music,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
   Sparkles,
+  Trash2,
   Type,
   Upload,
   WandSparkles,
 } from 'lucide-vue-next'
 import WaveformBars from './WaveformBars.vue'
 import TransitionPresetCard from './TransitionPresetCard.vue'
-import { isAudioFileName, resolveClipPreviewUrl } from '../../utils/media'
+import {
+  formatBytes,
+  isAudioFileName,
+  resolveClipPreviewUrl,
+  resolveUserClipThumbnailUrl,
+} from '../../utils/media'
 import { TRANSITION_PRESETS } from '../../utils/transitions'
+import {
+  isAttributionRequired,
+  licenseLabel,
+  safeMediaUrl,
+  sourceLabel,
+  stripExternalText,
+  visibleWarnings as toVisibleWarnings,
+} from '../../utils/externalText'
 
 const props = defineProps({
   activeTab: { type: String, default: 'ai' },
@@ -31,6 +46,11 @@ const props = defineProps({
   aiClips: { type: Array, default: () => [] },
   internalAssets: { type: Array, default: () => [] },
   isLoadingInternal: { type: Boolean, default: false },
+  userClips: { type: Array, default: () => [] },
+  isLoadingUserClips: { type: Boolean, default: false },
+  isUploadingUserClip: { type: Boolean, default: false },
+  userClipQuota: { type: Object, default: null },
+  userId: { type: [Number, String, null], default: null },
   addingClipId: { type: [String, Number, null], default: null },
   arollMedia: { type: Object, default: null },
   selectedClip: { type: Object, default: null },
@@ -48,6 +68,9 @@ const emit = defineEmits([
   'add-item',
   'add-internal',
   'refresh-internal',
+  'upload-user-clip',
+  'rename-user-clip',
+  'delete-user-clip',
   'open-ai',
   'select-clip',
   'upload-aroll',
@@ -61,6 +84,7 @@ const searchInput = ref(null)
 const tabs = [
   { key: 'ai', label: 'AI', icon: Sparkles },
   { key: 'search', label: 'Cari', icon: Search },
+  { key: 'clips', label: 'Klip', icon: Upload },
   { key: 'audio', label: 'Audio', icon: Music },
   { key: 'text', label: 'Teks', icon: Type },
   { key: 'transition', label: 'Transisi', icon: Blend },
@@ -79,29 +103,24 @@ const audioAssets = computed(() =>
   ),
 )
 
-const warningText = (warning) => {
-  if (warning === 'EXTERNAL_PROVIDER_NOT_CONFIGURED') {
-    return 'Penyedia stok video belum dikonfigurasi. Hubungi admin untuk mengisi API key Pexels/Pixabay.'
-  }
-  if (warning === 'COPYRIGHT_CHARACTER_UNAVAILABLE') return ''
-  if (warning.startsWith('EXTERNAL_SEARCH_FAILED:')) {
-    return `Pencarian eksternal gagal: ${warning.slice('EXTERNAL_SEARCH_FAILED:'.length).trim()}`
-  }
-  if (warning.startsWith('INTERNAL_SEARCH_FAILED:')) {
-    return 'Pencarian aset internal gagal.'
-  }
-  return warning
-}
-
-const visibleWarnings = computed(() =>
-  props.searchWarnings.map(warningText).filter(Boolean),
-)
+const visibleWarnings = computed(() => toVisibleWarnings(props.searchWarnings))
 
 const sourceOptions = [
   { value: 'all', label: 'Semua' },
-  { value: 'external', label: 'Eksternal' },
+  { value: 'pixabay', label: 'Pixabay' },
+  { value: 'wikimedia', label: 'Wikimedia' },
+  { value: 'internet_archive', label: 'Internet Archive' },
   { value: 'internal', label: 'Internal' },
 ]
+
+const cardTitle = (item) => stripExternalText(item.title, 120) || 'Klip B-Roll'
+const cardSource = (item) => sourceLabel(item.provider || item.source)
+const cardLicense = (item) => licenseLabel(item)
+const cardNeedsAttribution = (item) => isAttributionRequired(item)
+const cardRightsNotice = (item) => stripExternalText(item.rights_notice, 240)
+
+const suggestionNotice =
+  'Nama orang atau karakter film biasanya tidak tersedia di stok video gratis. Coba kata umum:'
 
 const focusSearch = () => {
   requestAnimationFrame(() => searchInput.value?.focus())
@@ -125,8 +144,10 @@ const searchItemPayload = (item) => {
   return {
     kind: 'external',
     provider: item.provider || 'pexels',
-    external_id: String(item.id),
+    external_id: String(item.external_id || item.id),
+    external_file: item.external_file || undefined,
     preview_url: item.preview_url || item.thumbnail_url,
+    thumbnail_url: item.thumbnail_url || undefined,
     q: props.searchQuery || item.title,
     title: item.title,
   }
@@ -177,6 +198,97 @@ const addAudioAsset = (asset) => {
 }
 
 const isAdding = (id) => String(props.addingClipId) === String(id)
+
+const clipFileInput = ref(null)
+const showClipConsent = ref(false)
+const clipConsentChecked = ref(false)
+const pendingClipFile = ref(null)
+
+const consentKey = computed(
+  () => `visumatch_clip_upload_consent_v1_${props.userId || 'anon'}`,
+)
+const hasClipConsent = () => localStorage.getItem(consentKey.value) === '1'
+
+const maxUploadMb = computed(
+  () =>
+    Math.round(
+      (Number(props.userClipQuota?.file_limits?.max_bytes) || 200 * 1024 * 1024) /
+        (1024 * 1024),
+    ),
+)
+const maxUploadMinutes = computed(() => {
+  const seconds = Number(props.userClipQuota?.file_limits?.max_duration) || 300
+  return Math.round((seconds / 60) * 10) / 10
+})
+
+const quotaText = computed(() => {
+  const quota = props.userClipQuota
+  if (!quota) return 'Klip yang kamu unggah untuk proyek ini'
+  return `${quota.used?.clips ?? 0}/${quota.limits?.maxClips ?? '-'} klip · ${formatBytes(
+    quota.used?.bytes ?? 0,
+  )} / ${formatBytes(quota.limits?.maxBytes ?? 0)}`
+})
+
+const pickClipFile = () => clipFileInput.value?.click()
+
+const requestClipUpload = (file) => {
+  if (!file || props.isUploadingUserClip) return
+  if (hasClipConsent()) {
+    emit('upload-user-clip', file)
+    return
+  }
+  pendingClipFile.value = file
+  clipConsentChecked.value = false
+  showClipConsent.value = true
+}
+
+const onClipFileChange = (event) => {
+  const file = event.target.files?.[0]
+  if (file) requestClipUpload(file)
+  event.target.value = ''
+}
+
+const onClipDrop = (event) => {
+  const file = event.dataTransfer?.files?.[0]
+  if (file) requestClipUpload(file)
+}
+
+const confirmClipConsent = () => {
+  if (!clipConsentChecked.value || !pendingClipFile.value) return
+  localStorage.setItem(consentKey.value, '1')
+  const file = pendingClipFile.value
+  pendingClipFile.value = null
+  showClipConsent.value = false
+  emit('upload-user-clip', file)
+}
+
+const cancelClipConsent = () => {
+  pendingClipFile.value = null
+  clipConsentChecked.value = false
+  showClipConsent.value = false
+}
+
+const clipPayload = (clip) => ({
+  kind: 'user_clip',
+  user_clip_id: clip.clip_id,
+  title: clip.display_name,
+})
+
+const addClip = (clip) => emit('add-item', clipPayload(clip))
+
+const clipThumbnail = (clip) => resolveUserClipThumbnailUrl(clip.clip_id)
+
+const clipDuration = (clip) => `${Number(clip.duration || 0).toFixed(1)}s`
+
+const renameClip = (clip) => {
+  const name = window.prompt('Nama klip', clip.display_name)
+  if (name === null) return
+  const trimmed = name.trim()
+  if (!trimmed || trimmed === clip.display_name) return
+  emit('rename-user-clip', { clipId: clip.clip_id, display_name: trimmed })
+}
+
+const deleteClip = (clip) => emit('delete-user-clip', clip)
 </script>
 
 <template>
@@ -196,12 +308,12 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
       </button>
     </div>
 
-    <div class="mx-2 grid shrink-0 grid-cols-5 gap-1 rounded-card bg-deep/60 p-1">
+    <div class="mx-2 grid shrink-0 grid-cols-6 gap-1 rounded-card bg-deep/60 p-1">
       <button
         v-for="tab in tabs"
         :key="tab.key"
         type="button"
-        class="flex h-8 items-center justify-center gap-1.5 rounded-chip text-[11px] font-medium transition-colors"
+        class="flex h-8 items-center justify-center gap-1 rounded-chip text-[10px] font-medium transition-colors"
         :class="
           activeTab === tab.key
             ? 'bg-raise text-ink shadow-sm'
@@ -320,12 +432,12 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
             </button>
           </div>
 
-          <div class="flex items-center gap-1">
+          <div class="flex flex-wrap items-center gap-1">
             <button
               v-for="option in sourceOptions"
               :key="option.value"
               type="button"
-              class="flex-1 rounded-chip px-2 py-1 text-[10px] font-medium transition-colors"
+              class="rounded-chip px-2 py-1 text-[10px] font-medium transition-colors"
               :class="
                 searchSource === option.value
                   ? 'bg-brand/20 text-brand'
@@ -342,21 +454,24 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
           </div>
 
           <div
-            v-if="searchMessage"
+            v-if="searchMessage || searchSuggestions.length"
             class="rounded-chip border border-ochre/40 bg-ochre/10 p-2 text-[10px] leading-relaxed text-ochre"
           >
-            <p>{{ searchMessage }}</p>
-            <div v-if="searchSuggestions.length" class="mt-1.5 flex flex-wrap gap-1">
-              <button
-                v-for="suggestion in searchSuggestions"
-                :key="suggestion"
-                type="button"
-                class="rounded-chip border border-ochre/40 bg-panel px-1.5 py-0.5 text-[10px] text-ink transition-colors hover:border-brand hover:text-brand"
-                @click="emit('search-suggestion', suggestion)"
-              >
-                {{ suggestion }}
-              </button>
-            </div>
+            <p v-if="searchMessage">{{ searchMessage }}</p>
+            <template v-if="searchSuggestions.length">
+              <p :class="{ 'mt-1': searchMessage }">{{ suggestionNotice }}</p>
+              <div class="mt-1.5 flex flex-wrap gap-1">
+                <button
+                  v-for="suggestion in searchSuggestions"
+                  :key="suggestion"
+                  type="button"
+                  class="rounded-chip border border-ochre/40 bg-panel px-1.5 py-0.5 text-[10px] text-ink transition-colors hover:border-brand hover:text-brand"
+                  @click="emit('search-suggestion', suggestion)"
+                >
+                  {{ suggestion }}
+                </button>
+              </div>
+            </template>
           </div>
         </div>
 
@@ -373,24 +488,11 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
             </p>
             <p class="mt-1 text-[11px] leading-relaxed text-mist">
               {{
-                searchMessage ||
-                'Telusuri katalog Pexels, Pixabay, atau aset studio internal.'
+                searchMessage
+                  ? 'Coba kata kunci lain atau pilih saran di atas.'
+                  : 'Telusuri Pixabay, Wikimedia Commons, Internet Archive, atau aset studio internal.'
               }}
             </p>
-            <div
-              v-if="searchSuggestions.length"
-              class="mt-3 flex flex-wrap justify-center gap-1.5"
-            >
-              <button
-                v-for="suggestion in searchSuggestions"
-                :key="suggestion"
-                type="button"
-                class="rounded-chip border border-edge bg-raise px-2 py-1 text-[10px] text-ink transition-colors hover:border-brand hover:text-brand"
-                @click="emit('search-suggestion', suggestion)"
-              >
-                {{ suggestion }}
-              </button>
-            </div>
           </div>
 
           <div v-else class="grid grid-cols-2 gap-2">
@@ -404,9 +506,9 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
             >
               <div class="relative aspect-video overflow-hidden bg-deep">
                 <img
-                  v-if="item.thumbnail_url"
-                  :src="item.thumbnail_url"
-                  :alt="item.title"
+                  v-if="safeMediaUrl(item.thumbnail_url)"
+                  :src="safeMediaUrl(item.thumbnail_url)"
+                  :alt="cardTitle(item)"
                   class="h-full w-full object-cover"
                   loading="lazy"
                 />
@@ -414,7 +516,19 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
                   <Film class="h-5 w-5 text-mist" />
                 </div>
                 <span class="absolute left-1.5 top-1.5 rounded-chip bg-deep/85 px-1.5 py-0.5 text-[9px] uppercase text-mist">
-                  {{ item.provider || item.source }}
+                  {{ cardSource(item) }}
+                </span>
+                <span
+                  v-if="cardLicense(item)"
+                  class="absolute right-1.5 top-1.5 rounded-chip border border-brand/40 bg-deep/85 px-1.5 py-0.5 text-[9px] font-medium text-brand"
+                >
+                  {{ cardLicense(item) }}
+                </span>
+                <span
+                  v-if="cardNeedsAttribution(item)"
+                  class="absolute bottom-1.5 left-1.5 rounded-chip border border-ochre/50 bg-deep/85 px-1.5 py-0.5 text-[9px] font-medium text-ochre"
+                >
+                  Perlu atribusi
                 </span>
                 <span v-if="item.duration" class="absolute bottom-1.5 right-1.5 rounded-chip bg-deep/85 px-1.5 py-0.5 font-mono text-[10px] text-ink">
                   {{ item.duration }}s
@@ -431,8 +545,14 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
                   </span>
                 </span>
               </div>
-              <p class="truncate px-2 py-1.5 text-[11px] text-ink" :title="item.title">
-                {{ item.title || 'Klip B-Roll' }}
+              <p class="truncate px-2 py-1.5 text-[11px] text-ink" :title="cardTitle(item)">
+                {{ cardTitle(item) }}
+              </p>
+              <p
+                v-if="cardRightsNotice(item)"
+                class="px-2 pb-1.5 text-[9px] leading-snug text-ochre/90"
+              >
+                {{ cardRightsNotice(item) }}
               </p>
             </div>
           </div>
@@ -555,6 +675,154 @@ const isAdding = (id) => String(props.addingClipId) === String(id)
         >
           Pilih klip video terlebih dahulu untuk menerapkan transisi lewat klik.
         </p>
+      </div>
+
+      <div v-else-if="activeTab === 'clips'" class="space-y-3 p-3">
+        <div class="flex items-start justify-between gap-2">
+          <div class="min-w-0">
+            <p class="text-sm font-medium text-ink">Klip saya</p>
+            <p class="truncate text-[10px] text-mist">{{ quotaText }}</p>
+          </div>
+          <button
+            type="button"
+            class="flex h-8 shrink-0 items-center gap-1.5 rounded-chip border border-brand/40 bg-brand/15 px-2.5 text-[11px] font-medium text-brand transition-colors hover:bg-brand/25 disabled:opacity-50"
+            :disabled="isUploadingUserClip"
+            @click="pickClipFile"
+          >
+            <LoaderCircle v-if="isUploadingUserClip" class="h-3.5 w-3.5 animate-spin" />
+            <Upload v-else class="h-3.5 w-3.5" />
+            <span>Unggah klip</span>
+          </button>
+        </div>
+
+        <input
+          ref="clipFileInput"
+          type="file"
+          accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"
+          class="hidden"
+          @change="onClipFileChange"
+        />
+
+        <div
+          role="button"
+          tabindex="0"
+          class="flex min-h-[84px] w-full cursor-pointer flex-col items-center justify-center gap-1 rounded-card border border-dashed border-edge bg-raise/40 p-3 text-center transition-colors hover:border-brand"
+          @click="pickClipFile"
+          @keyup.enter="pickClipFile"
+          @dragover.prevent
+          @drop.prevent="onClipDrop"
+        >
+          <Upload class="h-5 w-5 text-mist" />
+          <p class="text-xs font-medium text-ink">Tarik &amp; lepas video di sini</p>
+          <p class="text-[10px] text-mist">
+            MP4, WebM, MOV · maks {{ maxUploadMb }} MB / {{ maxUploadMinutes }} menit
+          </p>
+        </div>
+
+        <div
+          v-if="showClipConsent"
+          class="rounded-card border border-ochre/50 bg-ochre/10 p-3 text-[11px] leading-relaxed text-ink"
+        >
+          <p>
+            Gunakan hanya video yang kamu miliki atau yang kamu punya izin pakainya. Kamu
+            bertanggung jawab atas hak cipta klip yang diunggah.
+          </p>
+          <label class="mt-2 flex items-start gap-2">
+            <input v-model="clipConsentChecked" type="checkbox" class="mt-0.5" />
+            <span>Saya memahami dan menyetujui pernyataan ini.</span>
+          </label>
+          <div class="mt-2 flex justify-end gap-2">
+            <button
+              type="button"
+              class="h-7 rounded-chip border border-edge bg-panel px-2 text-[10px] text-mist hover:bg-edge"
+              @click="cancelClipConsent"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              class="h-7 rounded-chip bg-brand px-2.5 text-[10px] font-semibold text-deep disabled:opacity-50"
+              :disabled="!clipConsentChecked"
+              @click="confirmClipConsent"
+            >
+              Setuju &amp; unggah
+            </button>
+          </div>
+        </div>
+
+        <div v-if="isLoadingUserClips" class="flex items-center gap-2 py-6 text-xs text-mist">
+          <LoaderCircle class="h-4 w-4 animate-spin text-brand" />
+          Memuat klip...
+        </div>
+
+        <div
+          v-else-if="userClips.length === 0"
+          class="rounded-card border border-dashed border-edge p-6 text-center"
+        >
+          <Film class="mx-auto mb-2 h-6 w-6 text-mist" />
+          <p class="text-sm font-medium text-ink">Belum ada klip</p>
+          <p class="mt-1 text-[11px] leading-relaxed text-mist">
+            Unggah video milikmu untuk dipakai sebagai B-Roll di timeline.
+          </p>
+        </div>
+
+        <div v-else class="grid grid-cols-2 gap-2">
+          <div
+            v-for="clip in userClips"
+            :key="clip.clip_id"
+            draggable="true"
+            class="group cursor-grab overflow-hidden rounded-card border border-edge bg-raise transition-colors hover:border-mist/60 active:cursor-grabbing"
+            @dragstart="onDragStart($event, clipPayload(clip))"
+            @click="addClip(clip)"
+          >
+            <div class="relative aspect-video overflow-hidden bg-deep">
+              <img
+                v-if="clipThumbnail(clip)"
+                :src="clipThumbnail(clip)"
+                :alt="clip.display_name"
+                class="h-full w-full object-cover"
+                loading="lazy"
+              />
+              <div v-else class="flex h-full w-full items-center justify-center">
+                <Film class="h-5 w-5 text-mist" />
+              </div>
+              <span class="absolute left-1.5 top-1.5 rounded-chip bg-deep/85 px-1.5 py-0.5 text-[9px] uppercase text-mist">
+                Klip saya
+              </span>
+              <span class="absolute bottom-1.5 right-1.5 rounded-chip bg-deep/85 px-1.5 py-0.5 font-mono text-[10px] text-ink">
+                {{ clipDuration(clip) }}
+              </span>
+              <span class="absolute inset-0 flex items-center justify-center bg-deep/45 opacity-0 transition-opacity group-hover:opacity-100">
+                <span class="flex h-7 w-7 items-center justify-center rounded-full bg-brand text-deep">
+                  <Plus class="h-4 w-4" />
+                </span>
+              </span>
+            </div>
+            <div class="flex items-center gap-1 px-2 py-1.5">
+              <p class="min-w-0 flex-1 truncate text-[11px] text-ink" :title="clip.display_name">
+                {{ clip.display_name }}
+              </p>
+              <button
+                type="button"
+                class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-mist transition-colors hover:bg-panel hover:text-ink"
+                title="Ganti nama klip"
+                aria-label="Ganti nama klip"
+                @click.stop="renameClip(clip)"
+              >
+                <Pencil class="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-mist transition-colors hover:bg-signal/20 hover:text-signal"
+                title="Hapus klip"
+                aria-label="Hapus klip"
+                @click.stop="deleteClip(clip)"
+              >
+                <Trash2 class="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div v-else class="space-y-3 p-3">

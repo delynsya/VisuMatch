@@ -47,23 +47,53 @@ export const updateAISettingsSchema = z.object({
 
 export const searchBrollSchema = z.object({
   q: z.string().trim().min(1, 'Query cannot be empty').max(100, 'Query must be under 100 characters'),
-  source: z.enum(['all', 'external', 'internal']).default('all'),
+  source: z
+    .enum([
+      'all',
+      'external',
+      'internal',
+      'pixabay',
+      'pexels',
+      'wikimedia',
+      'internet_archive',
+    ])
+    .default('all'),
   page: z.coerce.number().int().min(1, 'Page must be at least 1').default(1),
   per_page: z.coerce.number().int().min(3, 'per_page must be at least 3').max(200, 'per_page cannot exceed 200').default(12),
   orientation: z.enum(['landscape', 'portrait', 'square']).default('landscape'),
 });
 
+export const searchSuggestionsSchema = z.object({
+  q: z
+    .string()
+    .trim()
+    .min(2, 'Query must be at least 2 characters')
+    .max(100, 'Query must be under 100 characters'),
+});
+
 export const timelineFromSearchSchema = z.object({
-  source: z.enum(['external', 'internal']),
+  source: z.enum(['external', 'internal', 'user_clip']),
   provider: z.string().optional(),
   external_id: z.string().optional(),
+  external_file: z.string().max(1000).optional(),
+  thumbnail_url: z.string().url().optional(),
+  title: z.string().max(255).optional(),
   tags: z.array(z.string()).optional(),
   asset_id: z.number().int().optional(),
+  user_clip_id: z.number().int().optional(),
   preview_url: z.string().url().optional(),
   q: z.string().optional(),
   start_pos: z.number().min(0, 'Start position must be non-negative'),
   end_pos: z.number().positive().optional(),
   track_layer: z.string().default('V2'),
+});
+
+export const renameUserClipSchema = z.object({
+  display_name: z
+    .string()
+    .trim()
+    .min(1, 'Nama klip wajib diisi')
+    .max(150, 'Nama klip maksimal 150 karakter'),
 });
 
 export const patchTimelineSchema = z.object({
@@ -77,6 +107,7 @@ export const regenerateTimelineSchema = z.object({
   preview_url: z.string().url().optional(),
   provider: z.string().optional(),
   external_id: z.string().optional(),
+  external_file: z.string().max(1000).optional(),
   tags: z.array(z.string()).optional(),
   search_query: z.string().optional(),
 });

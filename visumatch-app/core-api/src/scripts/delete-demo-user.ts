@@ -4,6 +4,11 @@ import readline from 'readline/promises';
 import { stdin as input, stdout as output } from 'process';
 import { PrismaClient, Role } from '@prisma/client';
 import { config } from '../config/env.js';
+import {
+  collectProjectBrollIds,
+  deleteUnreferencedBrollRows,
+  removeOrphanBrollFiles,
+} from '../services/brollStorageService.js';
 
 const prisma = new PrismaClient();
 const STORAGE_ROOT = path.resolve(config.storageRoot);
@@ -292,6 +297,9 @@ async function main(): Promise<void> {
   });
   const projectIds = projects.map((project) => project.project_id);
   const projectOwner = new Map(projects.map((project) => [project.project_id, project.user_id]));
+  // Collect B-Roll references before the timeline rows are removed so shared
+  // downloaded clips can be garbage-collected afterwards.
+  const brollIds = await collectProjectBrollIds(projectIds).catch(() => []);
 
   const exportJobs = projectIds.length
     ? await prisma.exportJob.findMany({
@@ -508,6 +516,24 @@ async function main(): Promise<void> {
         `DB sudah dihapus, tetapi file karantina gagal dibersihkan: ${relativeToStorage(trashRoot)}`,
       );
     }
+  }
+
+  // B-Roll downloads are shared between users, so only remove rows/files that
+  // are no longer referenced by any remaining timeline.
+  try {
+    const removedRows = await deleteUnreferencedBrollRows(brollIds);
+    const removedFiles = await removeOrphanBrollFiles();
+    if (removedRows > 0 || removedFiles > 0) {
+      console.log(
+        `B-Roll cleanup: ${removedRows} baris katalog, ${removedFiles} file tidak terpakai dihapus.`,
+      );
+    }
+  } catch (error) {
+    console.warn(
+      `DB sudah dihapus, tetapi cleanup file B-Roll gagal: ${
+        error instanceof Error ? error.message : 'unknown error'
+      }`,
+    );
   }
 
   console.log(

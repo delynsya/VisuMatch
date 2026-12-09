@@ -8,6 +8,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import { formatBytes } from '../../utils/media'
+import { visibleWarnings } from '../../utils/externalText'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -48,6 +49,8 @@ const fileInput = ref(null)
 const safeSongDuration = computed(() =>
   Math.max(1, Number(props.songDuration) || Number(props.duration) || 60),
 )
+
+const displayWarnings = computed(() => visibleWarnings(props.warnings))
 
 const windowLength = computed(() =>
   Math.max(0, Number(props.rangeEnd) - Number(props.rangeStart)),
@@ -377,6 +380,24 @@ const onFileChange = (event) => {
               </span>
             </div>
 
+            <div class="space-y-0.5">
+              <p class="text-[11px] text-mist">
+                Keyword dibuat oleh:
+                <span
+                  class="font-medium"
+                  :class="analysis.keyword_source === 'gemini' ? 'text-brand' : 'text-ochre'"
+                >
+                  {{ analysis.keyword_source === 'gemini' ? 'Gemini' : 'Mode cadangan' }}
+                </span>
+                <span
+                  v-if="analysis.keyword_source !== 'gemini' && analysis.fallback_reason"
+                  class="break-words text-[10px] text-mist/80"
+                >
+                  ({{ analysis.fallback_reason }})
+                </span>
+              </p>
+            </div>
+
             <div class="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
               <div class="min-w-0">
                 <span class="block text-[10px] text-mist">Lagu terdeteksi</span>
@@ -431,8 +452,8 @@ const onFileChange = (event) => {
             </div>
           </div>
 
-          <div v-if="warnings.length" class="space-y-1 rounded-card border border-edge bg-raise/50 p-3 text-[11px] text-ochre">
-            <p v-for="(warning, index) in warnings" :key="index">{{ warning }}</p>
+          <div v-if="displayWarnings.length" class="space-y-1 rounded-card border border-edge bg-raise/50 p-3 text-[11px] text-ochre">
+            <p v-for="(warning, index) in displayWarnings" :key="index">{{ warning }}</p>
           </div>
         </div>
 

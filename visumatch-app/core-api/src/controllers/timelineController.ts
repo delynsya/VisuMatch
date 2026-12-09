@@ -7,12 +7,15 @@ import { patchTimelineSchema, regenerateTimelineSchema, localAssetTimelineSchema
 import { decrypt } from '../utils/crypto.js';
 import {
   buildBroadenedQueries,
-  hasUsableTags,
+  getRelevanceMetrics,
+  isRelevantBrollResult,
   rankBrollResults,
-  MIN_RELEVANCE_SCORE,
-  MIN_ACCEPTABLE_SCORE,
 } from '../services/brollRelevance.js';
 import type { BRollSearchResult } from '../integrations/pexelsClient.js';
+import {
+  ensureLocalBrollClip,
+  isLocalBrollProvider,
+} from '../services/brollAssetService.js';
 
 export async function getTimelineHandler(request: FastifyRequest, reply: FastifyReply) {
   const { id } = request.params as { id: string };
@@ -23,6 +26,7 @@ export async function getTimelineHandler(request: FastifyRequest, reply: Fastify
     include: {
       b_roll: true,
       asset: true,
+      user_clip: true,
     },
     orderBy: [{ track_layer: 'asc' }, { start_pos: 'asc' }],
   });
@@ -95,6 +99,7 @@ export async function patchTimelineHandler(request: FastifyRequest, reply: Fasti
     include: {
       b_roll: true,
       asset: true,
+      user_clip: true,
     },
   });
 
@@ -147,25 +152,40 @@ export async function regenerateTimelineHandler(request: FastifyRequest, reply: 
   if (directPreviewUrl) {
     const directQuery =
       (parseResult.data.search_query || parseResult.data.keyword || 'b-roll').trim().slice(0, 100);
-    const newBRoll = await prisma.external_BRoll.create({
-      data: {
-        source_url: directPreviewUrl.slice(0, 500),
-        provider: parseResult.data.provider || 'pixabay',
-        search_query: directQuery,
-        external_id: parseResult.data.external_id
-          ? String(parseResult.data.external_id).slice(0, 100)
-          : null,
-        tags:
-          Array.isArray(parseResult.data.tags) && parseResult.data.tags.length > 0
-            ? parseResult.data.tags.join(', ').slice(0, 2000)
+    const provider = parseResult.data.provider || 'pixabay';
+
+    let newBRoll;
+    if (isLocalBrollProvider(provider)) {
+      if (!parseResult.data.external_id) {
+        throw new AppError(400, 'MISSING_EXTERNAL_ID', 'ID klip sumber wajib dikirim.');
+      }
+      newBRoll = await ensureLocalBrollClip({
+        provider,
+        externalId: parseResult.data.external_id,
+        externalFile: parseResult.data.external_file || null,
+        searchQuery: directQuery,
+      });
+    } else {
+      newBRoll = await prisma.external_BRoll.create({
+        data: {
+          source_url: directPreviewUrl.slice(0, 1000),
+          provider,
+          search_query: directQuery,
+          external_id: parseResult.data.external_id
+            ? String(parseResult.data.external_id).slice(0, 255)
             : null,
-      },
-    });
+          tags:
+            Array.isArray(parseResult.data.tags) && parseResult.data.tags.length > 0
+              ? parseResult.data.tags.join(', ').slice(0, 2000)
+              : null,
+        },
+      });
+    }
 
     const updated = await prisma.timeline_EDL.update({
       where: { edl_id: edlItemId },
       data: { b_roll_id: newBRoll.b_roll_id, asset_id: null },
-      include: { b_roll: true, asset: true },
+      include: { b_roll: true, asset: true, user_clip: true },
     });
 
     return reply.send({
@@ -189,6 +209,7 @@ export async function regenerateTimelineHandler(request: FastifyRequest, reply: 
     let llmApiKey: string | undefined;
     const configRow = await prisma.aPI_Configurations.findFirst({
       where: { provider_name: { in: ['gemini', 'openai', 'llm'] }, is_active: true },
+      orderBy: { config_id: 'desc' },
     });
     if (configRow) {
       try {
@@ -207,12 +228,13 @@ export async function regenerateTimelineHandler(request: FastifyRequest, reply: 
     searchQuery = alt.search_query_en || alt.keyword;
   }
 
-  // Search active external provider, scoring every hit against its Pixabay tags.
+  // Search active external provider. Broadened candidates are only accepted
+  // when the result still matches the ORIGINAL keyword, so fallback phrases
+  // cannot replace an empty search with unrelated clips.
   const queries = [searchQuery, ...buildBroadenedQueries(searchQuery)].slice(0, 5);
   let chosen: BRollSearchResult | null = null;
   let usedQuery = searchQuery;
   let usedScore = 0;
-  let bestOverall: { result: BRollSearchResult; score: number; query: string } | null = null;
 
   for (const query of queries) {
     let results: BRollSearchResult[] = [];
@@ -225,32 +247,21 @@ export async function regenerateTimelineHandler(request: FastifyRequest, reply: 
       break;
     }
 
-    if (!results || results.length === 0) continue;
+    const relevant = (results || []).filter((result) =>
+      isRelevantBrollResult(searchQuery, result),
+    );
+    if (relevant.length === 0) continue;
 
-    if (!hasUsableTags(results)) {
-      chosen = results[0];
-      usedQuery = query;
-      break;
-    }
-
-    const best = rankBrollResults(query, results)[0];
+    const best = rankBrollResults(searchQuery, relevant)[0];
     if (!best) continue;
 
-    if (!bestOverall || best.score > bestOverall.score) {
-      bestOverall = { result: best.result, score: best.score, query };
-    }
-    if (best.score >= MIN_RELEVANCE_SCORE) {
-      chosen = best.result;
-      usedQuery = query;
-      usedScore = best.score;
-      break;
-    }
-  }
-
-  if (!chosen && bestOverall && bestOverall.score >= MIN_ACCEPTABLE_SCORE) {
-    chosen = bestOverall.result;
-    usedQuery = bestOverall.query;
-    usedScore = bestOverall.score;
+    chosen = best.result;
+    usedQuery = query;
+    usedScore = getRelevanceMetrics(
+      searchQuery,
+      best.result.tags?.length ? best.result.tags : [best.result.title],
+    ).coverage;
+    break;
   }
 
   if (!chosen) {
@@ -263,10 +274,10 @@ export async function regenerateTimelineHandler(request: FastifyRequest, reply: 
 
   const newBRoll = await prisma.external_BRoll.create({
     data: {
-      source_url: chosen.preview_url,
+      source_url: chosen.preview_url.slice(0, 1000),
       provider: chosen.provider || 'pexels',
       search_query: usedQuery.slice(0, 100),
-      external_id: chosen.id ? String(chosen.id).slice(0, 100) : null,
+      external_id: chosen.id ? String(chosen.id).slice(0, 255) : null,
       tags:
         Array.isArray(chosen.tags) && chosen.tags.length > 0
           ? chosen.tags.join(', ').slice(0, 2000)
@@ -283,6 +294,7 @@ export async function regenerateTimelineHandler(request: FastifyRequest, reply: 
     include: {
       b_roll: true,
       asset: true,
+      user_clip: true,
     },
   });
 

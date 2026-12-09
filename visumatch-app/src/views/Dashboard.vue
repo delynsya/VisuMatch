@@ -5,6 +5,7 @@ import { api } from '../api'
 import { useAuth } from '../stores/auth'
 import { showToast } from '../toast'
 import BackdropMedia from '../components/BackdropMedia.vue'
+import { visibleWarnings } from '../utils/externalText'
 import { Search, Plus, RefreshCw, X, Play, Edit3, Trash2 } from 'lucide-vue-next'
 
 const router = useRouter()
@@ -17,6 +18,7 @@ const searchSource = ref('all') // all, external, internal
 const isSearching = ref(false)
 const searchResults = ref([])
 const searchWarnings = ref([])
+const searchMessage = ref('')
 const activePreviewVideo = ref(null)
 
 // Modal Buat Proyek Baru
@@ -74,6 +76,7 @@ const handleSearch = async () => {
   isSearching.value = true
   searchResults.value = []
   searchWarnings.value = []
+  searchMessage.value = ''
 
   try {
     const res = await api.searchBroll({
@@ -83,8 +86,9 @@ const handleSearch = async () => {
     })
     searchResults.value = res.results || []
     searchWarnings.value = res.warnings || []
+    searchMessage.value = res.message || ''
     if (searchResults.value.length === 0) {
-      showToast('Tidak ada video B-Roll yang ditemukan untuk kata kunci ini.', 'info')
+      showToast(searchMessage.value || `Tidak ada klip untuk "${q}".`, 'info')
     }
   } catch (err) {
     // Handled in apiRequest
@@ -319,8 +323,12 @@ onUnmounted(() => {
           </div>
 
           <!-- Peringatan Search API bila ada -->
-          <div v-if="searchWarnings.length > 0" class="text-sm text-ochre bg-bay/90 p-3 rounded-sm border border-edge">
-            <p v-for="w in searchWarnings" :key="w">{{ w }}</p>
+          <div
+            v-if="visibleWarnings(searchWarnings).length > 0 || searchMessage"
+            class="text-sm text-ochre bg-bay/90 p-3 rounded-sm border border-edge"
+          >
+            <p v-for="w in visibleWarnings(searchWarnings)" :key="w">{{ w }}</p>
+            <p v-if="searchMessage">{{ searchMessage }}</p>
           </div>
 
         </div>

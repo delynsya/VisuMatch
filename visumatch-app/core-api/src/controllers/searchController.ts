@@ -1,9 +1,14 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
 import { prisma } from '../utils/prisma.js';
 import { searchService } from '../services/searchService.js';
-import { searchBrollSchema, timelineFromSearchSchema } from '../schemas/index.js';
+import { suggestKeywordsForQuery } from '../services/searchSuggestions.js';
+import { searchBrollSchema, searchSuggestionsSchema, timelineFromSearchSchema } from '../schemas/index.js';
 import { AppError } from '../utils/errors.js';
 import { decrypt } from '../utils/crypto.js';
+import {
+  ensureLocalBrollClip,
+  isLocalBrollProvider,
+} from '../services/brollAssetService.js';
 
 export async function searchBrollHandler(request: FastifyRequest, reply: FastifyReply) {
   const parseResult = searchBrollSchema.safeParse(request.query);
@@ -17,6 +22,7 @@ export async function searchBrollHandler(request: FastifyRequest, reply: Fastify
   let llmApiKey: string | undefined;
   const configRow = await prisma.aPI_Configurations.findFirst({
     where: { provider_name: { in: ['gemini', 'openai', 'llm'] }, is_active: true },
+    orderBy: { config_id: 'desc' },
   });
   if (configRow) {
     try {
@@ -37,6 +43,18 @@ export async function searchBrollHandler(request: FastifyRequest, reply: Fastify
   });
 
   return reply.send(result);
+}
+
+export async function suggestBrollKeywordsHandler(request: FastifyRequest, reply: FastifyReply) {
+  const parseResult = searchSuggestionsSchema.safeParse(request.query);
+  if (!parseResult.success) {
+    throw parseResult.error;
+  }
+
+  // Never fail the user's search because suggestions are unavailable: the
+  // service returns [] on missing key / AI failure.
+  const keywords = await suggestKeywordsForQuery(parseResult.data.q);
+  return reply.send({ keywords });
 }
 
 export async function addTimelineFromSearchHandler(request: FastifyRequest, reply: FastifyReply) {
@@ -106,6 +124,7 @@ export async function addTimelineFromSearchHandler(request: FastifyRequest, repl
 
   let bRollId: number | null = null;
   let assetId: number | null = null;
+  let userClipId: number | null = null;
 
   if (data.source === 'external') {
     let resolvedProvider = data.provider || 'pexels';
@@ -125,19 +144,34 @@ export async function addTimelineFromSearchHandler(request: FastifyRequest, repl
       }
     }
 
-    const externalBRoll = await prisma.external_BRoll.create({
-      data: {
-        source_url: data.preview_url || '',
+    if (isLocalBrollProvider(resolvedProvider)) {
+      if (!data.external_id) {
+        throw new AppError(400, 'MISSING_EXTERNAL_ID', 'ID klip sumber wajib dikirim.');
+      }
+      // Download synchronously to server storage and store license metadata.
+      // The browser-supplied preview_url is intentionally ignored here.
+      const localRow = await ensureLocalBrollClip({
         provider: resolvedProvider,
-        search_query: data.q || '',
-        external_id: data.external_id ? String(data.external_id).slice(0, 100) : null,
-        tags:
-          Array.isArray(data.tags) && data.tags.length > 0
-            ? data.tags.join(', ').slice(0, 2000)
-            : null,
-      },
-    });
-    bRollId = externalBRoll.b_roll_id;
+        externalId: data.external_id,
+        externalFile: data.external_file || null,
+        searchQuery: data.q || '',
+      });
+      bRollId = localRow.b_roll_id;
+    } else {
+      const externalBRoll = await prisma.external_BRoll.create({
+        data: {
+          source_url: data.preview_url || '',
+          provider: resolvedProvider,
+          search_query: data.q || '',
+          external_id: data.external_id ? String(data.external_id).slice(0, 255) : null,
+          tags:
+            Array.isArray(data.tags) && data.tags.length > 0
+              ? data.tags.join(', ').slice(0, 2000)
+              : null,
+        },
+      });
+      bRollId = externalBRoll.b_roll_id;
+    }
   } else if (data.source === 'internal') {
     if (!data.asset_id) {
       throw new AppError(400, 'MISSING_ASSET_ID', 'asset_id is required for internal source');
@@ -149,6 +183,21 @@ export async function addTimelineFromSearchHandler(request: FastifyRequest, repl
       throw new AppError(404, 'ASSET_NOT_FOUND', 'Internal asset not found');
     }
     assetId = asset.asset_id;
+  } else if (data.source === 'user_clip') {
+    if (!data.user_clip_id) {
+      throw new AppError(400, 'MISSING_USER_CLIP_ID', 'user_clip_id is required for user_clip source');
+    }
+    const userClip = await prisma.userClip.findUnique({
+      where: { clip_id: data.user_clip_id },
+    });
+    if (
+      !userClip ||
+      userClip.user_id !== request.user!.userId ||
+      userClip.project_id !== projectId
+    ) {
+      throw new AppError(404, 'CLIP_NOT_FOUND', 'Klip unggahan tidak ditemukan');
+    }
+    userClipId = userClip.clip_id;
   }
 
   const timelineItem = await prisma.timeline_EDL.create({
@@ -159,10 +208,12 @@ export async function addTimelineFromSearchHandler(request: FastifyRequest, repl
       end_pos: endPos,
       b_roll_id: bRollId,
       asset_id: assetId,
+      user_clip_id: userClipId,
     },
     include: {
       b_roll: true,
       asset: true,
+      user_clip: true,
     },
   });
 

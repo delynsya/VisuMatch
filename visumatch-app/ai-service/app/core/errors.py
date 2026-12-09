@@ -69,3 +69,18 @@ class LLMUnavailableException(ServiceException):
             code="LLM_UNAVAILABLE",
             message=message
         )
+
+
+class LLMModelNotFoundException(ServiceException):
+    def __init__(self, model: str, detail: Optional[str] = None):
+        message = (
+            f"Gemini model '{model}' tidak ditemukan atau tidak tersedia untuk "
+            f"API key ini. Periksa nilai env LLM_MODEL."
+        )
+        if detail:
+            message = f"{message} Detail: {detail}"
+        super().__init__(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            code="LLM_MODEL_NOT_FOUND",
+            message=message
+        )

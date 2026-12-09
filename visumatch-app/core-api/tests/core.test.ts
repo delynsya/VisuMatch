@@ -37,7 +37,7 @@ describe('SearchService Unit Tests', () => {
         duration: 10,
         width: 1920,
         height: 1080,
-        tags: ['beach'],
+        tags: ['pantai'],
       },
     ],
   };
@@ -97,7 +97,7 @@ describe('SearchService Unit Tests', () => {
   });
 
   describe('DynamicExternalSearchProvider Unit Tests', () => {
-    it('should prioritize Pexels when both are active and Pexels succeeds', async () => {
+    it('should query both providers when both are active so Pixabay is not starved', async () => {
       const pexelsMock: ExternalSearchProvider = {
         search: async () => [
           {
@@ -142,8 +142,8 @@ describe('SearchService Unit Tests', () => {
       try {
         const provider = new DynamicExternalSearchProvider(pexelsMock, pixabayMock);
         const results = await provider.search('sky');
-        expect(results.length).toBe(1);
-        expect(results[0].provider).toBe('pexels');
+        expect(results.length).toBe(2);
+        expect(results.map((result) => result.provider)).toEqual(['pexels', 'pixabay']);
       } finally {
         prisma.aPI_Configurations.findMany = originalFindMany;
       }

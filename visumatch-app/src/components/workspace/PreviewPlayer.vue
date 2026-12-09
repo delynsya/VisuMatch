@@ -92,6 +92,7 @@ const clipLabel = computed(() => {
   if (props.selectedClip) {
     return (
       props.selectedClip.b_roll?.search_query ||
+      props.selectedClip.user_clip?.display_name ||
       props.selectedClip.asset?.title ||
       'Klip'
     )
@@ -100,6 +101,7 @@ const clipLabel = computed(() => {
   if (layer) {
     return (
       layer.clip.b_roll?.search_query ||
+      layer.clip.user_clip?.display_name ||
       layer.clip.asset?.title ||
       'B-Roll'
     )

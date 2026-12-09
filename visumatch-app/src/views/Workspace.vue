@@ -18,9 +18,12 @@ import { useAudioGraph } from '../composables/useAudioGraph'
 import { useTransport } from '../composables/useTransport'
 import { useEditorState } from '../composables/useEditorState'
 import { useSettingsModal } from '../composables/useSettingsModal'
+import { useAuth } from '../stores/auth'
 import {
   formatResolution,
   isAudioFileName,
+  needsBrollStreamUrl,
+  registerBrollStreamUrl,
   resolveClipPreviewUrl,
 } from '../utils/media'
 import { clamp } from '../utils/time'
@@ -33,6 +36,8 @@ import {
 
 const route = useRoute()
 const router = useRouter()
+const auth = useAuth()
+const currentUserId = computed(() => auth.user.value?.user_id || null)
 
 const projectId = computed(() => route.params.id)
 const project = ref(null)
@@ -48,6 +53,11 @@ let pollInterval = null
 
 const internalAssets = ref([])
 const isLoadingInternal = ref(false)
+
+const userClips = ref([])
+const isLoadingUserClips = ref(false)
+const isUploadingUserClip = ref(false)
+const userClipQuota = ref(null)
 
 const selectedClip = ref(null)
 const clipStart = ref(0)
@@ -105,8 +115,19 @@ const brollAnalysis = ref(null)
 const brollWarnings = ref([])
 const brollError = ref('')
 
+const SEARCH_SOURCE_KEY = 'visumatch_search_source'
+const SEARCH_SOURCES = ['all', 'pixabay', 'wikimedia', 'internet_archive', 'internal']
+const storedSearchSource = (() => {
+  try {
+    const value = sessionStorage.getItem(SEARCH_SOURCE_KEY)
+    return SEARCH_SOURCES.includes(value) ? value : 'all'
+  } catch {
+    return 'all'
+  }
+})()
+
 const searchQuery = ref('')
-const searchSource = ref('all')
+const searchSource = ref(storedSearchSource)
 const isSearching = ref(false)
 const searchResults = ref([])
 const searchWarnings = ref([])
@@ -435,11 +456,43 @@ const loadProjectDetail = async () => {
   }
 }
 
+const hydrateBrollStreamUrls = async (items) => {
+  const ids = [
+    ...new Set(
+      (items || [])
+        .map((clip) => clip.b_roll)
+        .filter(
+          (broll) =>
+            broll?.b_roll_id &&
+            (broll.preview_path || broll.storage_path) &&
+            needsBrollStreamUrl(broll.b_roll_id),
+        )
+        .map((broll) => broll.b_roll_id),
+    ),
+  ]
+  if (!ids.length) return
+  await Promise.allSettled(
+    ids.map(async (brollId) => {
+      try {
+        const res = await api.getBrollStreamToken(brollId)
+        if (res?.url) {
+          registerBrollStreamUrl(brollId, res.url, Date.parse(res.expires_at))
+        }
+      } catch {
+        // Preview falls back to the remote source URL when a token fails.
+      }
+    }),
+  )
+}
+
 const loadTimeline = async () => {
   if (!projectId.value) return
   try {
     const res = await api.getTimeline(projectId.value)
     timeline.value = res.timeline || []
+    await hydrateBrollStreamUrls(timeline.value)
+    // New array identity re-renders previews with the freshly cached URLs.
+    timeline.value = [...timeline.value]
     ensureVideoTracks(
       timeline.value.map((clip) => clip.track_layer || 'V2'),
       api,
@@ -468,6 +521,127 @@ const loadInternalAssets = async () => {
     // handled by api
   } finally {
     isLoadingInternal.value = false
+  }
+}
+
+const loadUserClips = async () => {
+  if (!projectId.value) return
+  isLoadingUserClips.value = true
+  try {
+    const res = await api.getUserClips(projectId.value)
+    userClips.value = res.clips || []
+    userClipQuota.value = res.quota || null
+  } catch {
+    // handled by api
+  } finally {
+    isLoadingUserClips.value = false
+  }
+}
+
+const readLocalVideoDuration = (file) =>
+  new Promise((resolve) => {
+    const url = URL.createObjectURL(file)
+    const video = document.createElement('video')
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      URL.revokeObjectURL(url)
+      resolve(value)
+    }
+    video.preload = 'metadata'
+    video.onloadedmetadata = () => {
+      const duration = Number(video.duration)
+      finish(Number.isFinite(duration) && duration > 0 ? duration : 0)
+    }
+    video.onerror = () => finish(0)
+    video.src = url
+  })
+
+const handleUploadUserClip = async (file) => {
+  if (!file || !projectId.value) return
+
+  const maxBytes = Number(userClipQuota.value?.file_limits?.max_bytes) || 200 * 1024 * 1024
+  const maxDuration = Number(userClipQuota.value?.file_limits?.max_duration) || 300
+
+  if (file.size > maxBytes) {
+    showToast(`Ukuran file melebihi batas ${Math.round(maxBytes / (1024 * 1024))} MB`, 'error')
+    return
+  }
+
+  const duration = await readLocalVideoDuration(file)
+  if (duration > maxDuration + 0.1) {
+    const maxMinutes = Math.round((maxDuration / 60) * 10) / 10
+    showToast(`Durasi klip melebihi batas ${maxMinutes} menit`, 'error')
+    return
+  }
+
+  isUploadingUserClip.value = true
+  try {
+    const res = await api.uploadUserClip(projectId.value, file)
+    if (res?.clip) {
+      userClips.value = [res.clip, ...userClips.value]
+    }
+    if (res?.quota) {
+      userClipQuota.value = res.quota
+    } else {
+      await loadUserClips()
+    }
+    showToast('Klip berhasil diunggah', 'success')
+  } catch {
+    // handled by api
+  } finally {
+    isUploadingUserClip.value = false
+  }
+}
+
+const handleRenameUserClip = async ({ clipId, display_name } = {}) => {
+  if (!clipId || !display_name) return
+  try {
+    const res = await api.renameUserClip(clipId, display_name)
+    if (res?.clip) {
+      userClips.value = userClips.value.map((clip) =>
+        clip.clip_id === clipId ? res.clip : clip,
+      )
+    }
+    await loadTimeline()
+    showToast('Nama klip diperbarui', 'success')
+  } catch {
+    // handled by api
+  }
+}
+
+const handleDeleteUserClip = async (clip) => {
+  if (!clip?.clip_id) return
+  if (!window.confirm(`Hapus klip "${clip.display_name}"?`)) return
+
+  try {
+    await api.deleteUserClip(clip.clip_id, false)
+    userClips.value = userClips.value.filter((item) => item.clip_id !== clip.clip_id)
+    await loadUserClips()
+    showToast('Klip dihapus', 'success')
+  } catch (err) {
+    if (err?.status !== 409) {
+      showToast(err?.message || 'Gagal menghapus klip', 'error')
+      return
+    }
+    const usageCount = err?.data?.error?.usage_count || 0
+    if (
+      !window.confirm(
+        `Klip ini masih dipakai di ${usageCount} tempat di timeline. Hapus juga dari timeline?`,
+      )
+    ) {
+      return
+    }
+    try {
+      await api.deleteUserClip(clip.clip_id, true)
+      userClips.value = userClips.value.filter((item) => item.clip_id !== clip.clip_id)
+      await loadTimeline()
+      await loadUserClips()
+      showToast('Klip dan pemakaian di timeline dihapus', 'success')
+    } catch {
+      // handled by api
+    }
   }
 }
 
@@ -694,7 +868,8 @@ const selectClip = (clip, options = {}) => {
   selectedClip.value = clip
   clipStart.value = clip.start_pos
   clipEnd.value = clip.end_pos
-  regenKeyword.value = clip.b_roll?.search_query || clip.asset?.title || ''
+  regenKeyword.value =
+    clip.b_roll?.search_query || clip.user_clip?.display_name || clip.asset?.title || ''
   rightCollapsed.value = false
   if (resetPlayhead) {
     seekTimeline(clip.start_pos)
@@ -1305,7 +1480,7 @@ const handleSplitClip = async (target) => {
     return
   }
 
-  if (!clip.asset_id && !clip.b_roll?.source_url) {
+  if (!clip.asset_id && !clip.user_clip_id && !clip.b_roll?.source_url) {
     showToast('Sumber klip tidak tersedia untuk dibagi', 'info')
     return
   }
@@ -1321,18 +1496,21 @@ const handleSplitClip = async (target) => {
     })
 
     const payload = {
-      source: clip.asset_id ? 'internal' : 'external',
+      source: clip.user_clip_id ? 'user_clip' : clip.asset_id ? 'internal' : 'external',
       start_pos: at,
       end_pos: originalEnd,
       track_layer: clip.track_layer || 'V2',
     }
-    if (clip.asset_id) {
+    if (clip.user_clip_id) {
+      payload.user_clip_id = clip.user_clip_id
+    } else if (clip.asset_id) {
       payload.asset_id = clip.asset_id
     } else {
       payload.provider = clip.b_roll?.provider || 'pexels'
       payload.preview_url = clip.b_roll?.source_url
       payload.q = clip.b_roll?.search_query || 'b-roll'
       if (clip.b_roll?.external_id) payload.external_id = clip.b_roll.external_id
+      if (clip.b_roll?.external_file) payload.external_file = clip.b_roll.external_file
       if (clip.b_roll?.tags) payload.tags = String(clip.b_roll.tags).split(',').map((t) => t.trim()).filter(Boolean)
     }
 
@@ -1363,8 +1541,47 @@ const handleSplitClip = async (target) => {
   }
 }
 
+const suggestionCache = new Map()
+let suggestionRequestId = 0
+
+const loadSuggestionsForQuery = async (query, backendSuggestions = []) => {
+  if (Array.isArray(backendSuggestions) && backendSuggestions.length > 0) {
+    searchSuggestions.value = backendSuggestions.slice(0, 6)
+    return
+  }
+
+  const normalized = String(query || '').trim().toLowerCase()
+  if (!normalized) {
+    searchSuggestions.value = []
+    return
+  }
+
+  if (suggestionCache.has(normalized)) {
+    searchSuggestions.value = suggestionCache.get(normalized) || []
+    return
+  }
+
+  const requestId = ++suggestionRequestId
+  try {
+    const res = await api.getBrollSuggestions(query)
+    const keywords = Array.isArray(res?.keywords) ? res.keywords.slice(0, 6) : []
+    suggestionCache.set(normalized, keywords)
+    if (
+      requestId === suggestionRequestId &&
+      searchQuery.value.trim().toLowerCase() === normalized
+    ) {
+      searchSuggestions.value = keywords
+    }
+  } catch {
+    if (requestId === suggestionRequestId) {
+      searchSuggestions.value = []
+    }
+  }
+}
+
 const handleSearchBroll = async () => {
-  if (!searchQuery.value.trim() || searchQuery.value.trim().length < 2) {
+  const query = searchQuery.value.trim()
+  if (!query || query.length < 2) {
     showToast('Masukkan minimal 2 karakter pencarian', 'info')
     return
   }
@@ -1375,14 +1592,22 @@ const handleSearchBroll = async () => {
   searchSuggestions.value = []
   try {
     const res = await api.searchBroll({
-      q: searchQuery.value.trim(),
+      q: query,
       source: searchSource.value,
       per_page: 8,
     })
-    searchResults.value = res.results || []
+    const results = res.results || []
+    searchResults.value = results
     searchWarnings.value = res.warnings || []
     searchMessage.value = res.message || ''
-    searchSuggestions.value = res.suggestions || []
+
+    // Suggestions are loaded asynchronously so the search itself is never
+    // delayed. They are only useful when results are empty or very few.
+    if (results.length < 3) {
+      void loadSuggestionsForQuery(query, res.suggestions || [])
+    } else {
+      searchSuggestions.value = []
+    }
   } catch {
     // handled by api
   } finally {
@@ -1396,8 +1621,25 @@ const handleSearchSuggestion = (value) => {
   handleSearchBroll()
 }
 
+const handleSearchSourceChange = (value) => {
+  const next = SEARCH_SOURCES.includes(value) ? value : 'all'
+  searchSource.value = next
+  try {
+    sessionStorage.setItem(SEARCH_SOURCE_KEY, next)
+  } catch {
+    // Session storage may be unavailable (private mode); the chip still works.
+  }
+}
+
 const normalizeIncoming = (item) => {
   if (item?.kind) return item
+  if (item?.user_clip_id || item?.clip_id) {
+    return {
+      kind: 'user_clip',
+      user_clip_id: item.user_clip_id || item.clip_id,
+      title: item.title || item.display_name,
+    }
+  }
   if (item?.asset_id || item?.source === 'internal') {
     return {
       kind: 'internal',
@@ -1408,8 +1650,10 @@ const normalizeIncoming = (item) => {
   return {
     kind: 'external',
     provider: item.provider || 'pexels',
-    external_id: item.id !== undefined ? String(item.id) : undefined,
+    external_id: item.external_id !== undefined ? String(item.external_id) : String(item.id),
+    external_file: item.external_file || undefined,
     preview_url: item.preview_url || item.thumbnail_url,
+    thumbnail_url: item.thumbnail_url || undefined,
     q: searchQuery.value || item.title,
     title: item.title,
   }
@@ -1422,7 +1666,8 @@ const addNormalizedItem = async (incoming, startPos) => {
     showToast('Klip tidak memiliki URL pratinjau', 'error')
     return
   }
-  addingClipId.value = item.asset_id || item.external_id || item.preview_url
+  addingClipId.value =
+    item.user_clip_id || item.asset_id || item.external_id || item.preview_url
   try {
     const payload = {
       source: item.kind,
@@ -1436,6 +1681,11 @@ const addNormalizedItem = async (incoming, startPos) => {
       if (item.external_id !== undefined) {
         payload.external_id = String(item.external_id)
       }
+      if (item.external_file) payload.external_file = item.external_file
+      if (item.thumbnail_url) payload.thumbnail_url = item.thumbnail_url
+      if (item.title) payload.title = item.title
+    } else if (item.kind === 'user_clip') {
+      payload.user_clip_id = item.user_clip_id
     } else {
       payload.asset_id = item.asset_id
     }
@@ -1506,7 +1756,8 @@ const handleUseAlternative = (item) => {
   handleRegenerateClip({
     preview_url: item.preview_url,
     provider: item.provider || 'pixabay',
-    external_id: item.id !== undefined ? String(item.id) : undefined,
+    external_id: item.external_id !== undefined ? String(item.external_id) : String(item.id),
+    external_file: item.external_file || undefined,
     tags: Array.isArray(item.tags) ? item.tags : [],
     search_query: query,
   })
@@ -1646,6 +1897,7 @@ onMounted(async () => {
   await loadProjectDetail()
   await loadTimeline()
   await loadInternalAssets()
+  await loadUserClips()
   await loadEditorState(projectId.value, arollMedia.value, api, arollStreamUrl.value)
   syncMedia(arollMedia.value, arollStreamUrl.value)
   syncBroll()
@@ -1741,6 +1993,11 @@ onUnmounted(() => {
             :ai-clips="aiClips"
             :internal-assets="internalAssets"
             :is-loading-internal="isLoadingInternal"
+            :user-clips="userClips"
+            :is-loading-user-clips="isLoadingUserClips"
+            :is-uploading-user-clip="isUploadingUserClip"
+            :user-clip-quota="userClipQuota"
+            :user-id="currentUserId"
             :adding-clip-id="addingClipId"
             :aroll-media="arollMedia"
             :selected-clip="selectedClip"
@@ -1749,12 +2006,15 @@ onUnmounted(() => {
             :selected-text-clip="selectedTextClip"
             @update:activeTab="activeTab = $event"
             @update:searchQuery="searchQuery = $event"
-            @update:searchSource="searchSource = $event"
+                @update:searchSource="handleSearchSourceChange"
             @search="handleSearchBroll"
             @search-suggestion="handleSearchSuggestion"
             @add-item="handleAddItem"
             @add-internal="handleAddInternalToTimeline"
             @refresh-internal="loadInternalAssets"
+            @upload-user-clip="handleUploadUserClip"
+            @rename-user-clip="handleRenameUserClip"
+            @delete-user-clip="handleDeleteUserClip"
             @open-ai="openBrollModal"
             @select-clip="selectClip"
             @upload-aroll="triggerUploadARoll"

@@ -67,6 +67,7 @@ const isInternal = computed(() => Boolean(props.clip.asset_id))
 const title = computed(() => {
   const name =
     props.clip.b_roll?.search_query ||
+    props.clip.user_clip?.display_name ||
     props.clip.asset?.title ||
     'Klip B-Roll'
   const tags = props.clip.b_roll?.tags
@@ -296,7 +297,7 @@ onBeforeUnmount(stopListening)
 
     <Film class="hidden h-3 w-3 shrink-0 opacity-70 sm:block" />
     <span class="min-w-0 flex-1 truncate text-[11px] font-semibold">
-      {{ clip.b_roll?.search_query || clip.asset?.title || 'Klip B-Roll' }}
+      {{ clip.b_roll?.search_query || clip.user_clip?.display_name || clip.asset?.title || 'Klip B-Roll' }}
     </span>
     <span
       v-if="clip.b_roll?.mood"

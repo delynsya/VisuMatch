@@ -87,6 +87,16 @@ class QueryNormalizeResponse(BaseModel):
     tokens: List[str]
 
 
+# Search Keyword Suggestion Schemas
+class KeywordSuggestionRequest(BaseModel):
+    query: str = Field(..., min_length=2, max_length=100)
+
+
+class KeywordSuggestionResponse(BaseModel):
+    source: Literal["llm"] = "llm"
+    keywords: List[str] = Field(default_factory=list)
+
+
 # Multimodal Audio-Context B-Roll Schemas
 class AudioContextRequest(BaseModel):
     song_title: Optional[str] = Field(default=None, max_length=255)
@@ -116,6 +126,8 @@ class AudioContextSegment(BaseModel):
 
 class AudioContextResponse(BaseModel):
     source: Literal["llm", "fallback"]
+    keyword_source: Literal["gemini", "fallback"] = "fallback"
+    fallback_reason: Optional[str] = None
     overall_mood: str
     bpm_estimate: int
     segments: List[AudioContextSegment]

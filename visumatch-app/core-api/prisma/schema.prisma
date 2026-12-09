@@ -46,6 +46,7 @@ model Users {
   assets             Internal_Assets[]
   email_verifications Email_Verifications[]
   payment_transactions PaymentTransaction[]
+  user_clips         UserClip[]
 
   @@map("Users")
 }
@@ -64,6 +65,7 @@ model Projects {
   timeline_edl  Timeline_EDL[]
   pipeline_status PipelineStatus?
   export_jobs   ExportJob[]
+  user_clips    UserClip[]
 
   @@map("Projects")
 }
@@ -121,17 +123,39 @@ model Extracted_Keywords {
 
 model External_BRoll {
   b_roll_id     Int            @id @default(autoincrement())
-  source_url    String         @db.VarChar(500)
+  source_url    String         @db.VarChar(1000)
   provider      String         @db.VarChar(50)
   search_query  String         @db.VarChar(100)
   mood          String?        @db.VarChar(100)
-  thumbnail_url String?        @db.VarChar(500)
+  thumbnail_url String?        @db.VarChar(1000)
   duration      Float?
-  external_id   String?        @db.VarChar(100)
+  external_id   String?        @db.VarChar(255)
   tags          String?        @db.Text
+
+  // Legal-source metadata (Wikimedia Commons / Internet Archive). All fields
+  // are nullable/defaulted so existing Pixabay/Pexels rows remain valid.
+  title                String?   @db.VarChar(255)
+  external_file        String?   @db.VarChar(1000)
+  creator              String?   @db.VarChar(255)
+  license_name         String?   @db.VarChar(100)
+  license_url          String?   @db.VarChar(500)
+  source_page_url      String?   @db.VarChar(500)
+  attribution_required Boolean   @default(false)
+  share_alike          Boolean   @default(false)
+  public_domain        Boolean   @default(false)
+  rights_notice        String?   @db.Text
+  size_bytes           Int?
+  format               String?   @db.VarChar(20)
+  mime_type            String?   @db.VarChar(100)
+  width                Int?
+  height               Int?
+  storage_path         String?   @db.VarChar(500)
+  preview_path         String?   @db.VarChar(500)
+  downloaded_at        DateTime? @db.DateTime(0)
 
   timelines    Timeline_EDL[]
 
+  @@index([provider, external_id])
   @@map("External_BRoll")
 }
 
@@ -151,18 +175,44 @@ model Internal_Assets {
   @@map("Internal_Assets")
 }
 
+model UserClip {
+  clip_id        Int      @id @default(autoincrement())
+  user_id        Int
+  project_id     Int
+  original_name  String   @db.VarChar(255)
+  display_name   String   @db.VarChar(150)
+  file_path      String   @db.VarChar(500)
+  thumbnail_path String?  @db.VarChar(500)
+  mime_type      String   @db.VarChar(50)
+  size_bytes     Int
+  duration       Float
+  width          Int?
+  height         Int?
+  created_at     DateTime @default(now())
+
+  user      Users        @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+  project   Projects     @relation(fields: [project_id], references: [project_id], onDelete: Cascade)
+  timelines Timeline_EDL[]
+
+  @@index([user_id])
+  @@index([project_id])
+  @@map("User_Clips")
+}
+
 model Timeline_EDL {
-  edl_id      Int             @id @default(autoincrement())
-  project_id  Int
-  track_layer String          @db.VarChar(10)
-  start_pos   Float
-  end_pos     Float
-  b_roll_id   Int?
-  asset_id    Int?
+  edl_id       Int             @id @default(autoincrement())
+  project_id   Int
+  track_layer  String          @db.VarChar(10)
+  start_pos    Float
+  end_pos      Float
+  b_roll_id    Int?
+  asset_id     Int?
+  user_clip_id Int?
 
   project     Projects        @relation(fields: [project_id], references: [project_id], onDelete: Cascade)
   b_roll      External_BRoll? @relation(fields: [b_roll_id], references: [b_roll_id], onDelete: SetNull)
   asset       Internal_Assets?@relation(fields: [asset_id], references: [asset_id], onDelete: Restrict)
+  user_clip   UserClip?       @relation(fields: [user_clip_id], references: [clip_id], onDelete: Restrict)
 
   @@map("Timeline_EDL")
 }
@@ -210,7 +260,7 @@ model ExportJob {
   watermark     Boolean   @default(false)
   error_message String?   @db.Text
   created_at    DateTime  @default(now())
-  updated_at    DateTime  @updatedAt
+  updated_at    DateTime  @default(now()) @updatedAt
   completed_at  DateTime?
   expires_at    DateTime?
 
@@ -238,8 +288,8 @@ model PaymentTransaction {
   auto_renew              Boolean   @default(false)
   created_at              DateTime  @default(now())
   updated_at              DateTime  @updatedAt
-  paid_at                 DateTime?
-  expires_at              DateTime?
+  paid_at                 DateTime? @db.DateTime(0)
+  expires_at              DateTime? @db.DateTime(0)
 
   user                    Users     @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
 

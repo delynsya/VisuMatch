@@ -8,11 +8,9 @@ import { dynamicExternalSearchProvider } from '../integrations/externalSearchPro
 import { BRollSearchResult } from '../integrations/pexelsClient.js';
 import { pipelineService } from './pipelineService.js';
 import {
-  hasUsableTags,
+  isRelevantBrollResult,
   rankBrollResults,
   scoreBrollRelevance,
-  MIN_RELEVANCE_SCORE,
-  MIN_ACCEPTABLE_SCORE,
 } from './brollRelevance.js';
 import { AppError } from '../utils/errors.js';
 import { config } from '../config/env.js';
@@ -55,6 +53,8 @@ export interface AudioContextAnalysis {
   duration: number;
   context_source: AudioMetadataInfo['contextSource'];
   llm_source: 'llm' | 'fallback';
+  keyword_source: 'gemini' | 'fallback';
+  fallback_reason?: string | null;
   transcription: {
     attempted: boolean;
     used: boolean;
@@ -778,6 +778,8 @@ export class AudioContextMatcherService {
 
     const llmApiKey = await pipelineService.getLlmApiKey();
     let llmSource: 'llm' | 'fallback' = 'fallback';
+    let keywordSource: 'gemini' | 'fallback' = 'fallback';
+    let fallbackReason: string | null = llmApiKey ? null : 'Header X-LLM-Api-Key tidak ada';
     let overallMood: string;
     let bpm: number;
     let segments: AudioContextSegment[];
@@ -808,7 +810,8 @@ export class AudioContextMatcherService {
         llm_key_configured: Boolean(llmApiKey),
       });
 
-      geminiCalls += 1;
+      // Gemini is only actually called by the ai-service when a key is present.
+      if (llmApiKey) geminiCalls += 1;
       const llmResult = await aiClient.analyzeAudioContext(analysisPayload, llmApiKey);
 
       debugLog('ai-result', 'raw audio-context result from ai-service', {
@@ -831,10 +834,14 @@ export class AudioContextMatcherService {
       }
 
       llmSource = llmResult.source;
+      keywordSource =
+        llmResult.keyword_source ?? (llmResult.source === 'llm' ? 'gemini' : 'fallback');
+      fallbackReason = llmResult.fallback_reason ?? null;
       overallMood = llmResult.overall_mood || normalized[0].mood || 'neutral';
       bpm = metadata.bpm || llmResult.bpm_estimate || 100;
       segments = normalized;
     } catch (err: any) {
+      fallbackReason = err?.message || 'unknown error';
       warnings.push(
         `LLM context engine tidak tersedia (${err?.message || 'unknown error'}). Menggunakan analisis mood heuristik.`
       );
@@ -871,9 +878,6 @@ export class AudioContextMatcherService {
       let chosen: BRollSearchResult | null = null;
       let usedQuery = '';
       let usedTier = -1;
-      let bestOverall:
-        | { result: BRollSearchResult; score: number; query: string; tier: number }
-        | null = null;
 
       for (let tier = 0; tier < candidates.length; tier += 1) {
         const query = candidates[tier];
@@ -886,27 +890,19 @@ export class AudioContextMatcherService {
             hits: results?.length || 0,
           });
 
-          if (!results || results.length === 0) continue;
+          // Only keep hits that still match the ORIGINAL segment query. A
+          // broadened/mood fallback phrase must not introduce unrelated clips.
+          const relevant = (results || []).filter((result) =>
+            isRelevantBrollResult(segment.search_query, result),
+          );
+          if (relevant.length === 0) continue;
 
-          // Pexels does not expose tags, so keep provider relevance order.
-          if (!hasUsableTags(results)) {
-            chosen = results[0];
+          const best = rankBrollResults(segment.search_query, relevant)[0];
+          if (best) {
+            chosen = best.result;
             usedQuery = query;
             usedTier = tier;
             break;
-          }
-
-          const best = rankBrollResults(query, results)[0];
-          if (best) {
-            if (!bestOverall || best.score > bestOverall.score) {
-              bestOverall = { result: best.result, score: best.score, query, tier };
-            }
-            if (best.score >= MIN_RELEVANCE_SCORE) {
-              chosen = best.result;
-              usedQuery = query;
-              usedTier = tier;
-              break;
-            }
           }
         } catch (err: any) {
           if (err?.message === 'EXTERNAL_PROVIDER_NOT_CONFIGURED') {
@@ -929,17 +925,6 @@ export class AudioContextMatcherService {
             error: err?.message || 'provider error',
           });
         }
-      }
-
-      if (!chosen && bestOverall && bestOverall.score >= MIN_ACCEPTABLE_SCORE) {
-        chosen = bestOverall.result;
-        usedQuery = bestOverall.query;
-        usedTier = bestOverall.tier;
-        warnings.push(
-          `Relevansi rendah untuk "${segment.search_query}". Memakai klip dengan skor ${bestOverall.score.toFixed(
-            2
-          )} dari query yang lebih umum "${bestOverall.query}".`
-        );
       }
 
       if (!chosen) {
@@ -1084,6 +1069,8 @@ export class AudioContextMatcherService {
         duration,
         context_source: metadata.contextSource,
         llm_source: llmSource,
+        keyword_source: keywordSource,
+        fallback_reason: fallbackReason,
         transcription: {
           attempted: transcription.attempted,
           used: transcription.used,

@@ -5,7 +5,7 @@ Stateless STT and NLP microservice for VisuMatch.
 ## Fitur & Arsitektur
 - **FastAPI + Uvicorn**: Inferensi non-blocking dengan threadpool & semaphore concurrency limit.
 - **Speech-to-Text**: `faster-whisper` (default model `base`), ekstraksi audio mono 16kHz via `ffmpeg`.
-- **LLM Keyword Extraction & Query Normalization**: Google Gemini (`google-genai` gemini-2.5-flash) dengan output JSON ketat dan mekanisme retry.
+- **LLM Keyword Extraction & Query Normalization**: Google Gemini (`google-genai`) dengan model yang dapat dikonfigurasi lewat env `LLM_MODEL` (default `gemini-3.5-flash-lite`), output JSON ketat, dan mekanisme retry.
 - **Graceful NLP Fallback**: Tokenizer & stopwords lokal (Indonesia & Inggris) bila Gemini timeout atau tanpa API key.
 - **Keamanan**: Wajib header `X-Internal-Token`, key LLM diterima per-request via `X-LLM-Api-Key` (tanpa log/penyimpanan), validasi path traversal pada storage root.
 - **Mock Mode**: Jalankan tanpa model STT (`MOCK_MODE=true`) untuk testing cepat.

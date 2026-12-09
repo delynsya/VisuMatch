@@ -15,6 +15,12 @@ import {
   type ExportResolution,
 } from '../services/exportService.js';
 import { getEffectivePlanForUser, getQuotaForUser } from '../services/subscriptionService.js';
+import {
+  collectCreditItems,
+  collectCreditWarnings,
+  formatCreditHtml,
+  formatCreditText,
+} from '../services/creditsService.js';
 
 const FFMPEG_MISSING_MESSAGE =
   'FFmpeg tidak ditemukan di server. Pasang FFmpeg dan pastikan ada di PATH, atau set FFMPEG_PATH. Lihat README untuk cara pasang di Windows.';
@@ -277,6 +283,75 @@ export async function downloadExportHandler(request: FastifyRequest, reply: Fast
   return reply.send(fs.createReadStream(absolutePath));
 }
 
+async function loadProjectCredits(projectId: number) {
+  const project = await prisma.projects.findUnique({
+    where: { project_id: projectId },
+    select: {
+      project_name: true,
+      timeline_edl: {
+        select: {
+          b_roll: {
+            select: {
+              b_roll_id: true,
+              title: true,
+              creator: true,
+              license_name: true,
+              license_url: true,
+              source_page_url: true,
+              provider: true,
+              attribution_required: true,
+              share_alike: true,
+              public_domain: true,
+              search_query: true,
+            },
+          },
+        },
+      },
+    },
+  });
+
+  if (!project) {
+    throw new AppError(404, 'PROJECT_NOT_FOUND', 'Project not found');
+  }
+
+  const rows = (project.timeline_edl || [])
+    .map((clip) => clip.b_roll)
+    .filter((row): row is NonNullable<typeof row> => Boolean(row));
+
+  const items = collectCreditItems(rows);
+  return {
+    project_name: project.project_name,
+    items,
+    text: formatCreditText(project.project_name, items),
+    html: formatCreditHtml(project.project_name, items),
+    warnings: collectCreditWarnings(items),
+  };
+}
+
+export async function getExportCreditsHandler(request: FastifyRequest, reply: FastifyReply) {
+  const { id } = request.params as { id: string };
+  const projectId = parseProjectId(id);
+  const credits = await loadProjectCredits(projectId);
+  return reply.send(credits);
+}
+
+export async function downloadExportCreditsHandler(request: FastifyRequest, reply: FastifyReply) {
+  const { id } = request.params as { id: string };
+  const projectId = parseProjectId(id);
+  const credits = await loadProjectCredits(projectId);
+
+  const baseName = String(credits.project_name || 'visumatch')
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+    .replace(/\s+/g, '-')
+    .slice(0, 80);
+  const fileName = `${baseName || 'visumatch'}-kredit.txt`;
+
+  reply.header('Content-Type', 'text/plain; charset=utf-8');
+  reply.header('Content-Disposition', `attachment; filename="${fileName}"`);
+  reply.header('Cache-Control', 'no-store');
+  return reply.send(credits.text);
+}
+
 export async function exportTimelineHandler(request: FastifyRequest, reply: FastifyReply) {
   const { id } = request.params as { id: string };
   const projectId = parseInt(id, 10);
@@ -293,7 +368,7 @@ export async function exportTimelineHandler(request: FastifyRequest, reply: Fast
     include: {
       media_aroll: true,
       timeline_edl: {
-        include: { b_roll: true, asset: true },
+        include: { b_roll: true, asset: true, user_clip: true },
         orderBy: [{ track_layer: 'asc' }, { start_pos: 'asc' }],
       },
     },
@@ -308,7 +383,7 @@ export async function exportTimelineHandler(request: FastifyRequest, reply: Fast
     let edlContent = `TITLE: ${project.project_name.toUpperCase()}\nFCM: NON-DROP FRAME\n\n`;
     project.timeline_edl.forEach((clip, index) => {
       const eventNum = String(index + 1).padStart(3, '0');
-      const reel = clip.b_roll ? 'BROLL' : 'ASSET';
+      const reel = clip.b_roll ? 'BROLL' : clip.user_clip ? 'UPLD' : 'ASSET';
       const track = clip.track_layer === 'V2' ? 'V' : clip.track_layer;
 
       const formatTime = (secs: number) => {
@@ -325,7 +400,9 @@ export async function exportTimelineHandler(request: FastifyRequest, reply: Fast
       const dstOut = formatTime(clip.end_pos);
 
       edlContent += `${eventNum}  ${reel}    ${track}     C        ${srcIn} ${srcOut} ${dstIn} ${dstOut}\n`;
-      const clipName = clip.b_roll ? clip.b_roll.search_query : clip.asset?.title || 'Clip';
+      const clipName = clip.b_roll
+        ? clip.b_roll.search_query
+        : clip.user_clip?.display_name || clip.asset?.title || 'Clip';
       edlContent += `* FROM CLIP NAME: ${clipName}\n\n`;
     });
 
@@ -339,8 +416,12 @@ export async function exportTimelineHandler(request: FastifyRequest, reply: Fast
   xml += `  <project>\n    <name>${project.project_name}</name>\n    <children>\n      <sequence>\n        <name>${project.project_name}</name>\n        <media>\n          <video>\n            <track>\n`;
 
   project.timeline_edl.forEach((clip, index) => {
-    const clipName = clip.b_roll ? clip.b_roll.search_query : clip.asset?.title || 'Clip';
-    const clipUrl = clip.b_roll ? clip.b_roll.source_url : clip.asset?.file_path || '';
+    const clipName = clip.b_roll
+      ? clip.b_roll.search_query
+      : clip.user_clip?.display_name || clip.asset?.title || 'Clip';
+    const clipUrl = clip.b_roll
+      ? clip.b_roll.source_url
+      : clip.user_clip?.file_path || clip.asset?.file_path || '';
     const startFrame = Math.round(clip.start_pos * 25);
     const endFrame = Math.round(clip.end_pos * 25);
 

@@ -17,12 +17,28 @@ import {
 } from '../controllers/projectController.js';
 import { uploadARollHandler, streamARollHandler } from '../controllers/uploadController.js';
 import {
+  uploadUserClipHandler,
+  listUserClipsHandler,
+  renameUserClipHandler,
+  deleteUserClipHandler,
+  streamUserClipHandler,
+  thumbnailUserClipHandler,
+} from '../controllers/userClipController.js';
+import {
   getPipelineStatusHandler,
   manualExtractKeywordsHandler,
   manualFetchBrollHandler,
   manualSyncTimelineHandler,
 } from '../controllers/pipelineController.js';
-import { searchBrollHandler, addTimelineFromSearchHandler } from '../controllers/searchController.js';
+import {
+  searchBrollHandler,
+  suggestBrollKeywordsHandler,
+  addTimelineFromSearchHandler,
+} from '../controllers/searchController.js';
+import {
+  getBrollStreamTokenHandler,
+  streamBrollHandler,
+} from '../controllers/brollController.js';
 import {
   getTimelineHandler,
   patchTimelineHandler,
@@ -37,6 +53,8 @@ import {
   downloadExportHandler,
   getExportOptionsHandler,
   exportTimelineHandler,
+  getExportCreditsHandler,
+  downloadExportCreditsHandler,
 } from '../controllers/exportController.js';
 import {
   updateProfileHandler,
@@ -566,9 +584,66 @@ export async function appRoutes(app: FastifyInstance) {
   app.post('/projects/:id/broll/fetch', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, manualFetchBrollHandler);
   app.post('/projects/:id/timeline/sync', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, manualSyncTimelineHandler);
 
+  // Uploaded B-Roll clips ("Klip saya") (Creator Only)
+  app.post(
+    '/projects/:id/user-clips',
+    {
+      preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership],
+      config: { rateLimit: { max: 30, timeWindow: '1 hour' } },
+    },
+    uploadUserClipHandler,
+  );
+  app.get(
+    '/projects/:id/user-clips',
+    { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] },
+    listUserClipsHandler,
+  );
+  app.get(
+    '/user-clips/:clipId/stream',
+    { preHandler: [authenticate, authorizeRole(['Creator'])] },
+    streamUserClipHandler,
+  );
+  app.get(
+    '/user-clips/:clipId/thumbnail',
+    { preHandler: [authenticate, authorizeRole(['Creator'])] },
+    thumbnailUserClipHandler,
+  );
+  app.patch(
+    '/user-clips/:clipId',
+    { preHandler: [authenticate, authorizeRole(['Creator'])] },
+    renameUserClipHandler,
+  );
+  app.delete(
+    '/user-clips/:clipId',
+    { preHandler: [authenticate, authorizeRole(['Creator'])] },
+    deleteUserClipHandler,
+  );
+
   // Search (Creator Only)
   app.get('/search/broll', { preHandler: [authenticate, authorizeRole(['Creator'])] }, searchBrollHandler);
+  app.get(
+    '/search/broll/suggestions',
+    {
+      preHandler: [authenticate, authorizeRole(['Creator'])],
+      config: { rateLimit: { max: 60, timeWindow: '1 hour' } },
+    },
+    suggestBrollKeywordsHandler,
+  );
   app.post('/projects/:id/timeline/from-search', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, addTimelineFromSearchHandler);
+
+  // B-Roll local playback (short-lived signed token; <video> cannot send Bearer)
+  app.get(
+    '/b-roll/:id/stream-token',
+    { preHandler: [authenticate, authorizeRole(['Creator'])] },
+    getBrollStreamTokenHandler,
+  );
+  app.get(
+    '/b-roll/:id/stream',
+    {
+      config: { rateLimit: { max: 600, timeWindow: '1 minute' } },
+    },
+    streamBrollHandler,
+  );
 
   // Timeline (Creator Only)
   app.get('/projects/:id/timeline', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, getTimelineHandler);
@@ -632,6 +707,8 @@ export async function appRoutes(app: FastifyInstance) {
 
   // Export (Creator Only)
   app.get('/projects/:id/export/options', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, getExportOptionsHandler);
+  app.get('/projects/:id/export/credits', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, getExportCreditsHandler);
+  app.get('/projects/:id/export/credits/download', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, downloadExportCreditsHandler);
   app.post('/projects/:id/export/video', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, exportVideoHandler);
   app.get('/projects/:id/exports', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, getExportJobsHandler);
   app.get('/exports/:jobId', { preHandler: [authenticate, authorizeRole(['Creator'])] }, getExportJobHandler);

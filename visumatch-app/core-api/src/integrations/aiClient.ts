@@ -35,6 +35,11 @@ export interface NormalizeQueryResponse {
   tokens: string[];
 }
 
+export interface KeywordSuggestionResponse {
+  source: 'llm';
+  keywords: string[];
+}
+
 export interface AudioContextRequest {
   song_title?: string | null;
   artist?: string | null;
@@ -63,6 +68,8 @@ export interface AudioContextSegment {
 
 export interface AudioContextResponse {
   source: 'llm' | 'fallback';
+  keyword_source?: 'gemini' | 'fallback';
+  fallback_reason?: string | null;
   overall_mood: string;
   bpm_estimate: number;
   segments: AudioContextSegment[];
@@ -237,6 +244,42 @@ export class AIClient {
         search_query_en: query,
         tokens: query.split(/\s+/).filter(Boolean),
       };
+    }
+  }
+
+  /**
+   * Ask Gemini for 4-6 generic stock-search keywords. Never blocks the main
+   * search: any failure (no key, timeout, invalid JSON) returns an empty list.
+   */
+  async suggestSearchKeywords(
+    query: string,
+    llmApiKey?: string,
+    timeoutMs = 4000,
+  ): Promise<string[]> {
+    if (config.mockAi || !llmApiKey) {
+      return [];
+    }
+
+    try {
+      const res = await this.client.post<KeywordSuggestionResponse>(
+        '/v1/query/suggest-keywords',
+        { query },
+        {
+          headers: { 'X-LLM-Api-Key': llmApiKey },
+          timeout: timeoutMs,
+        },
+      );
+      const keywords = Array.isArray(res.data?.keywords) ? res.data.keywords : [];
+      return keywords
+        .map((keyword) => String(keyword || '').trim())
+        .filter((keyword) => keyword.length > 0)
+        .slice(0, 6);
+    } catch (err: any) {
+      debugLog('ai-client', 'keyword suggestion unavailable', {
+        query,
+        error: err?.message || 'unknown error',
+      });
+      return [];
     }
   }
 }

@@ -6,6 +6,10 @@ import { config } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
 import { createProjectSchema, updateProjectSchema, updateAISettingsSchema } from '../schemas/index.js';
 import { getQuotaForUser } from '../services/subscriptionService.js';
+import {
+  cleanupBrollAfterDeletion,
+  collectProjectBrollIds,
+} from '../services/brollStorageService.js';
 
 export async function createProjectHandler(request: FastifyRequest, reply: FastifyReply) {
   const parseResult = createProjectSchema.safeParse(request.body);
@@ -99,6 +103,7 @@ export async function getProjectDetailHandler(request: FastifyRequest, reply: Fa
         include: {
           b_roll: true,
           asset: true,
+          user_clip: true,
         },
         orderBy: [{ track_layer: 'asc' }, { start_pos: 'asc' }],
       },
@@ -172,9 +177,33 @@ export async function deleteProjectHandler(request: FastifyRequest, reply: Fasti
     request.log.warn(`Could not delete physical directory: ${projectStorageDir}`);
   }
 
-  // Cascade delete in Prisma DB
-  await prisma.projects.delete({
-    where: { project_id: projectId },
+  // Uploaded clips live under storage/user-clips/<userId>/<projectId>/
+  const userClipDir = path.join(
+    config.storageRoot,
+    'user-clips',
+    String(project.user_id),
+    String(projectId),
+  );
+  try {
+    await fs.rm(userClipDir, { recursive: true, force: true });
+  } catch (err) {
+    request.log.warn(`Could not delete uploaded clip directory: ${userClipDir}`);
+  }
+
+  // Delete timeline rows first so the user_clip FK (RESTRICT) cannot block
+  // the project cascade when uploaded clips are still referenced.
+  // Collect B-Roll references before the timeline rows disappear so their
+  // downloaded files can be garbage-collected afterwards.
+  const brollIds = await collectProjectBrollIds([projectId]).catch(() => []);
+
+  await prisma.$transaction([
+    prisma.timeline_EDL.deleteMany({ where: { project_id: projectId } }),
+    prisma.projects.delete({ where: { project_id: projectId } }),
+  ]);
+
+  // Shared clips stay on disk while another project still references them.
+  await cleanupBrollAfterDeletion(brollIds).catch((err) => {
+    request.log.warn({ err, projectId }, 'B-Roll storage cleanup failed');
   });
 
   return reply.send({ success: true, message: 'Project deleted successfully' });

@@ -5,12 +5,15 @@ import {
   CheckCircle2,
   CircleAlert,
   Clock3,
+  Copy,
   Download,
+  FileText,
   Film,
   Loader2,
   Lock,
   RefreshCw,
   Sparkles,
+  TriangleAlert,
   X,
 } from 'lucide-vue-next'
 import { api } from '../../api'
@@ -37,6 +40,11 @@ const errorMessage = ref('')
 const job = ref(null)
 const history = ref([])
 const isLoadingHistory = ref(false)
+const credits = ref(null)
+const isLoadingCredits = ref(false)
+const creditsError = ref('')
+const isCopyingCredits = ref(false)
+const isDownloadingCredits = ref(false)
 let pollTimer = null
 
 const isFreePlan = computed(() => options.value?.plan !== 'premium')
@@ -137,6 +145,66 @@ const loadHistory = async () => {
   }
 }
 
+const loadCredits = async () => {
+  if (!props.projectId) return
+  isLoadingCredits.value = true
+  creditsError.value = ''
+  try {
+    credits.value = await api.getExportCredits(props.projectId)
+  } catch (err) {
+    creditsError.value = err?.message || 'Gagal memuat teks kredit.'
+  } finally {
+    isLoadingCredits.value = false
+  }
+}
+
+const copyCredits = async () => {
+  const text = credits.value?.text || ''
+  if (!text) return
+  isCopyingCredits.value = true
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      const area = document.createElement('textarea')
+      area.value = text
+      area.setAttribute('readonly', '')
+      area.style.position = 'fixed'
+      area.style.opacity = '0'
+      document.body.appendChild(area)
+      area.select()
+      document.execCommand('copy')
+      document.body.removeChild(area)
+    }
+    showToast('Teks kredit disalin', 'success')
+  } catch {
+    showToast('Gagal menyalin teks kredit', 'error')
+  } finally {
+    isCopyingCredits.value = false
+  }
+}
+
+const downloadCredits = async () => {
+  if (!props.projectId) return
+  isDownloadingCredits.value = true
+  creditsError.value = ''
+  try {
+    const blob = await api.downloadExportCredits(props.projectId)
+    const url = window.URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = `${String(props.projectName || 'visumatch').replace(/[^\w.-]+/g, '-')}-kredit.txt`
+    document.body.appendChild(anchor)
+    anchor.click()
+    window.URL.revokeObjectURL(url)
+    document.body.removeChild(anchor)
+  } catch (err) {
+    creditsError.value = err?.message || 'Gagal mengunduh teks kredit.'
+  } finally {
+    isDownloadingCredits.value = false
+  }
+}
+
 const refreshJob = async (jobId) => {
   try {
     const res = await api.getExportJob(jobId)
@@ -224,8 +292,11 @@ watch(
       job.value = null
       errorMessage.value = ''
       history.value = []
+      credits.value = null
+      creditsError.value = ''
       void loadOptions()
       void loadHistory()
+      void loadCredits()
     } else {
       stopPolling()
     }
@@ -411,6 +482,112 @@ onUnmounted(stopPolling)
             <button type="button" class="font-medium text-brand underline hover:brightness-125" @click="emit('export-timeline', 'xml')">XML</button>
             <button type="button" class="font-medium text-brand underline hover:brightness-125" @click="emit('export-timeline', 'edl')">EDL</button>
           </span>
+        </div>
+
+        <div class="border-t border-edge pt-4">
+          <div class="mb-2 flex items-center justify-between gap-2">
+            <h3 class="flex items-center gap-1.5 text-sm font-semibold text-ink">
+              <FileText class="h-4 w-4 text-mist" />
+              Kredit &amp; atribusi
+            </h3>
+            <span
+              v-if="credits?.warnings?.count"
+              class="rounded-chip border border-edge bg-well px-2 py-0.5 font-mono text-[10px] text-mist"
+            >
+              {{ credits.warnings.count }} klip
+            </span>
+          </div>
+
+          <p v-if="isLoadingCredits" class="text-xs text-mist">Memuat teks kredit...</p>
+          <p v-else-if="creditsError" class="text-xs text-signal">{{ creditsError }}</p>
+
+          <template v-else-if="credits">
+            <div
+              v-if="credits.warnings?.share_alike"
+              class="mb-2 flex items-start gap-2 rounded-sm border border-signal/50 bg-signal/10 p-3 text-xs text-signal"
+            >
+              <TriangleAlert class="mt-0.5 h-4 w-4 shrink-0" />
+              <span>
+                Video memuat klip berlisensi CC BY-SA. Aturan "share alike" dapat memengaruhi
+                lisensi hasil karya turunan Anda.
+              </span>
+            </div>
+            <div
+              v-else-if="credits.warnings?.attribution_required"
+              class="mb-2 flex items-start gap-2 rounded-sm border border-ochre/50 bg-ochre/10 p-3 text-xs text-ochre"
+            >
+              <TriangleAlert class="mt-0.5 h-4 w-4 shrink-0" />
+              <span>Beberapa klip wajib atribusi. Sertakan teks kredit saat memublikasikan video.</span>
+            </div>
+
+            <div class="rounded-sm border border-edge bg-well p-3">
+              <ul v-if="credits.items?.length" class="space-y-2 text-xs">
+                <li
+                  v-for="item in credits.items"
+                  :key="item.b_roll_id"
+                  class="border-b border-edge/60 pb-2 last:border-b-0 last:pb-0"
+                >
+                  <p class="font-medium text-ink">{{ item.title }}</p>
+                  <p class="text-mist">Pembuat: <span class="text-ink">{{ item.creator }}</span></p>
+                  <p class="text-mist">
+                    Lisensi:
+                    <a
+                      v-if="item.license_url"
+                      :href="item.license_url"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="font-medium text-brand underline hover:brightness-125"
+                    >{{ item.license_name }}</a>
+                    <span v-else class="text-ink">{{ item.license_name }}</span>
+                  </p>
+                  <p class="text-mist">
+                    Sumber:
+                    <a
+                      v-if="item.source_page_url"
+                      :href="item.source_page_url"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="font-medium text-brand underline hover:brightness-125"
+                    >{{ item.provider }}</a>
+                    <span v-else class="text-ink">{{ item.provider }}</span>
+                  </p>
+                </li>
+              </ul>
+              <p v-else class="text-xs text-mist">
+                Tidak ada klip yang memerlukan atribusi.
+              </p>
+
+              <pre
+                v-if="credits.text"
+                class="mt-3 max-h-40 overflow-y-auto whitespace-pre-wrap break-words rounded-chip bg-deep/40 p-2 font-mono text-[10px] leading-relaxed text-mist"
+              >{{ credits.text }}</pre>
+
+              <div class="mt-3 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  class="inline-flex h-8 items-center gap-1.5 rounded-chip border border-edge bg-raise px-2.5 text-[11px] font-medium text-ink transition-colors hover:bg-edge disabled:opacity-50"
+                  :disabled="isCopyingCredits || !credits.text"
+                  @click="copyCredits"
+                >
+                  <Copy class="h-3 w-3" />
+                  {{ isCopyingCredits ? 'Menyalin...' : 'Salin kredit' }}
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex h-8 items-center gap-1.5 rounded-chip border border-edge bg-raise px-2.5 text-[11px] font-medium text-ink transition-colors hover:bg-edge disabled:opacity-50"
+                  :disabled="isDownloadingCredits"
+                  @click="downloadCredits"
+                >
+                  <Download class="h-3 w-3" />
+                  {{ isDownloadingCredits ? 'Mengunduh...' : 'Unduh kredit .txt' }}
+                </button>
+              </div>
+
+              <p v-if="options?.watermark" class="mt-2 text-[10px] leading-relaxed text-ochre">
+                Video ini memakai watermark. Teks kredit tetap ditampilkan dan wajib disertakan.
+              </p>
+            </div>
+          </template>
         </div>
 
         <div class="border-t border-edge pt-4">

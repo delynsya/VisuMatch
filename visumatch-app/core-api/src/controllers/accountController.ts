@@ -22,6 +22,10 @@ import {
   effectivePlan,
 } from './authController.js';
 import {
+  cleanupBrollAfterDeletion,
+  collectProjectBrollIds,
+} from '../services/brollStorageService.js';
+import {
   getQuotaForUser,
   daysUntil,
   planLimits,
@@ -653,11 +657,16 @@ export async function cancelSubscriptionHandler(request: FastifyRequest, reply: 
 // Hapus akun
 // ==========================================
 
-async function removeProjectArtifacts(projectIds: number[], logger: FastifyRequest['log']): Promise<void> {
+async function removeProjectArtifacts(
+  projectIds: number[],
+  userId: number,
+  logger: FastifyRequest['log'],
+): Promise<void> {
   for (const projectId of projectIds) {
     const targets = [
       path.join(config.storageRoot, 'aroll', String(projectId)),
       path.join(config.storageRoot, 'audio-context', String(projectId)),
+      path.join(config.storageRoot, 'user-clips', String(userId), String(projectId)),
     ];
     for (const target of targets) {
       await fsp.rm(target, { recursive: true, force: true }).catch((err) => {
@@ -709,9 +718,17 @@ export async function deleteAccountHandler(request: FastifyRequest, reply: Fasti
   }
 
   if (projectIds.length > 0) {
+    // Remove timeline rows first so the user_clip FK (RESTRICT) cannot block
+    // the project cascade during account deletion. Collect B-Roll references
+    // first so downloaded files can be garbage-collected afterwards.
+    const brollIds = await collectProjectBrollIds(projectIds).catch(() => []);
+    await prisma.timeline_EDL.deleteMany({ where: { project_id: { in: projectIds } } });
     await prisma.projects.deleteMany({ where: { project_id: { in: projectIds } } });
+    await cleanupBrollAfterDeletion(brollIds).catch((err) => {
+      request.log.warn({ err }, 'B-Roll storage cleanup failed during account deletion');
+    });
   }
-  await removeProjectArtifacts(projectIds, request.log);
+  await removeProjectArtifacts(projectIds, user.user_id, request.log);
 
   const now = new Date();
   const suffix = `${user.user_id}_${now.getTime().toString(36)}`;

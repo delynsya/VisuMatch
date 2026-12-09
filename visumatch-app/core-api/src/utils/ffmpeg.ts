@@ -201,6 +201,8 @@ export interface ProbeResult {
   hasAudio: boolean;
   width: number | null;
   height: number | null;
+  formatName: string | null;
+  formatLongName: string | null;
 }
 
 export async function probeMedia(filePath: string): Promise<ProbeResult | null> {
@@ -222,7 +224,7 @@ export async function probeMedia(filePath: string): Promise<ProbeResult | null> 
     if (result.code !== 0) return null;
 
     const parsed = JSON.parse(result.stdout || '{}') as {
-      format?: { duration?: string };
+      format?: { duration?: string; format_name?: string; format_long_name?: string };
       streams?: Array<{
         codec_type?: string;
         width?: number;
@@ -246,6 +248,8 @@ export async function probeMedia(filePath: string): Promise<ProbeResult | null> 
       hasAudio: Boolean(audioStream),
       width: videoStream?.width ?? null,
       height: videoStream?.height ?? null,
+      formatName: parsed.format?.format_name ?? null,
+      formatLongName: parsed.format?.format_long_name ?? null,
     };
   } catch {
     return null;

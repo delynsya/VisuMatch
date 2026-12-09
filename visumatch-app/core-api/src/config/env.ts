@@ -85,6 +85,37 @@ export const config = {
   premiumTrialDays: positiveInt(process.env.PREMIUM_TRIAL_DAYS, 7),
   expiryReminderDays: positiveInt(process.env.EXPIRY_REMINDER_DAYS, 3),
 
+  // Uploaded B-Roll clips (per file + per-plan quota)
+  maxUploadClipBytes: positiveInt(process.env.MAX_UPLOAD_CLIP_MB, 200) * 1024 * 1024,
+  maxUploadClipDuration: positiveInt(process.env.MAX_UPLOAD_CLIP_DURATION_SEC, 300),
+  freeMaxUploadClips: positiveInt(process.env.FREE_MAX_UPLOAD_CLIPS, 5),
+  freeMaxUploadBytes: positiveInt(process.env.FREE_MAX_UPLOAD_BYTES_MB, 500) * 1024 * 1024,
+  premiumMaxUploadClips: positiveInt(process.env.PREMIUM_MAX_UPLOAD_CLIPS, 50),
+  premiumMaxUploadBytes: positiveInt(process.env.PREMIUM_MAX_UPLOAD_BYTES_MB, 5120) * 1024 * 1024,
+
+  // Legal B-Roll sources (Wikimedia Commons / Internet Archive)
+  // The User-Agent must identify the application and a contact address so it
+  // complies with the Wikimedia/Internet Archive automation policies. No
+  // personal contact is hard-coded here; set it through the environment.
+  brollUserAgent: process.env.BROLL_USER_AGENT || 'VisuMatch/1.0',
+  brollHttpTimeoutMs: positiveInt(process.env.BROLL_HTTP_TIMEOUT_MS, 12000),
+  brollCacheTtlSec: positiveInt(process.env.BROLL_CACHE_TTL_SEC, 300),
+  brollMaxDownloadBytes: positiveInt(process.env.BROLL_MAX_DOWNLOAD_MB, 100) * 1024 * 1024,
+  brollMaxDurationSec: positiveInt(process.env.BROLL_MAX_DURATION_SEC, 300),
+  brollDownloadTimeoutMs: positiveInt(process.env.BROLL_DOWNLOAD_TIMEOUT_MS, 120000),
+  brollMaxRedirects: positiveInt(process.env.BROLL_MAX_REDIRECTS, 3),
+  brollDownloadAllowedHosts: (process.env.BROLL_DOWNLOAD_ALLOWED_HOSTS || 'upload.wikimedia.org,archive.org')
+    .split(',')
+    .map((host) => host.trim().toLowerCase())
+    .filter(Boolean),
+  brollWikimediaEnabled: process.env.BROLL_WIKIMEDIA_ENABLED !== 'false',
+  brollInternetArchiveEnabled: process.env.BROLL_INTERNET_ARCHIVE_ENABLED !== 'false',
+  // Dedicated secret for short-lived B-Roll stream tokens. Never reuse
+  // JWT_SECRET or ENCRYPTION_KEY. When empty, an ephemeral per-process secret
+  // is generated (tokens stop working after a restart).
+  brollStreamSecret: cleanSecret(process.env.BROLL_STREAM_SECRET),
+  brollStreamTokenTtlSec: positiveInt(process.env.BROLL_STREAM_TOKEN_TTL_SEC, 900),
+
   // Midtrans (sandbox)
   midtransMode: cleanEnvValue(process.env.MIDTRANS_MODE) || 'sandbox',
   midtransServerKey: cleanSecret(process.env.MIDTRANS_SERVER_KEY),

@@ -109,10 +109,16 @@ interface TimelineClip {
     provider?: string | null;
     search_query?: string | null;
     duration?: number | null;
+    storage_path?: string | null;
+    preview_path?: string | null;
   } | null;
   asset?: {
     file_path?: string | null;
     title?: string | null;
+  } | null;
+  user_clip?: {
+    file_path?: string | null;
+    display_name?: string | null;
   } | null;
 }
 
@@ -432,6 +438,21 @@ async function resolveBrollSource(
   tempDir: string,
   logger: FastifyBaseLogger,
 ): Promise<string> {
+  if (clip.user_clip) {
+    const filePath = String(clip.user_clip.file_path || '').trim();
+    if (!filePath) {
+      throw new ExportUserError('CLIP_SOURCE_MISSING', 'Ada klip unggahan yang tidak memiliki file.');
+    }
+    const resolved = resolveStoragePath(filePath);
+    if (!(await pathExists(resolved))) {
+      throw new ExportUserError(
+        'CLIP_FILE_MISSING',
+        `File klip unggahan "${clip.user_clip.display_name || path.basename(filePath)}" tidak ditemukan di server.`,
+      );
+    }
+    return resolved;
+  }
+
   if (clip.asset) {
     const filePath = String(clip.asset.file_path || '').trim();
     if (!filePath) {
@@ -453,6 +474,27 @@ async function resolveBrollSource(
   }
 
   const sourceUrl = String(clip.b_roll?.source_url || '').trim();
+
+  // Legal-source clips are downloaded to server storage at add time. Prefer
+  // the original file (not the preview) so export renders the full quality.
+  const localRelative = String(clip.b_roll?.storage_path || clip.b_roll?.preview_path || '').trim();
+  if (localRelative) {
+    const resolved = resolveStoragePath(localRelative);
+    if (await pathExists(resolved)) {
+      return resolved;
+    }
+  }
+
+  // Legal-source clips must render from the downloaded copy; never hotlink
+  // them back to the provider during export.
+  const provider = String(clip.b_roll?.provider || '');
+  if (provider === 'wikimedia' || provider === 'internet_archive') {
+    throw new ExportUserError(
+      'CLIP_FILE_MISSING',
+      'File klip B-Roll dari sumber legal tidak ditemukan di server. Tambahkan ulang klip tersebut.',
+    );
+  }
+
   if (!sourceUrl) {
     throw new ExportUserError('CLIP_SOURCE_MISSING', 'Ada klip B-Roll yang tidak memiliki sumber video.');
   }
@@ -523,7 +565,7 @@ async function buildExportPlan(
   }
 
   const allClips = (timelineClips || [])
-    .filter((clip) => Boolean(clip.b_roll || clip.asset))
+    .filter((clip) => Boolean(clip.b_roll || clip.asset || clip.user_clip))
     .map((clip) => ({
       ...clip,
       start: Math.max(0, finiteNumber(clip.start_pos, 0)),
@@ -1164,7 +1206,7 @@ async function renderExportJob(jobId: number, logger: FastifyBaseLogger): Promis
         include: {
           media_aroll: { orderBy: { uploaded_at: 'desc' } },
           timeline_edl: {
-            include: { b_roll: true, asset: true },
+            include: { b_roll: true, asset: true, user_clip: true },
             orderBy: [{ track_layer: 'asc' }, { start_pos: 'asc' }],
           },
         },

@@ -4,23 +4,24 @@ import { showToast } from './toast'
 const BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:3000/api/v1'
 
 export async function apiRequest(endpoint, options = {}) {
+  const { silent = false, ...requestOptions } = options
   const url = `${BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`
   const token = localStorage.getItem('token')
 
-  const headers = new Headers(options.headers || {})
+  const headers = new Headers(requestOptions.headers || {})
 
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`)
   }
 
   // Set JSON Content-Type only if not FormData and not already set
-  const isFormData = options.body instanceof FormData
-  if (!isFormData && !headers.has('Content-Type') && options.body && typeof options.body === 'string') {
+  const isFormData = requestOptions.body instanceof FormData
+  if (!isFormData && !headers.has('Content-Type') && requestOptions.body && typeof requestOptions.body === 'string') {
     headers.set('Content-Type', 'application/json')
   }
 
   const fetchOptions = {
-    ...options,
+    ...requestOptions,
     headers,
   }
 
@@ -52,7 +53,7 @@ export async function apiRequest(endpoint, options = {}) {
         } catch {
           // ignore
         }
-        showToast(errorMsg, 'error')
+        if (!silent) showToast(errorMsg, 'error')
         throw new Error(errorMsg)
       }
       return await res.blob()
@@ -74,7 +75,7 @@ export async function apiRequest(endpoint, options = {}) {
         (typeof data === 'object' && data?.message) ||
         `Terjadi kesalahan (${res.status})`
 
-      showToast(errorMessage, 'error')
+      if (!silent) showToast(errorMessage, 'error')
 
       const err = new Error(errorMessage)
       err.status = res.status
@@ -86,8 +87,10 @@ export async function apiRequest(endpoint, options = {}) {
   } catch (err) {
     if (err.name === 'TypeError' && err.message?.includes('fetch')) {
       const netMsg = 'Tidak dapat terhubung ke server backend atau terjadi kendala CORS.'
-      showToast(netMsg, 'error')
-      console.error('[API Network/CORS Error]', err)
+      if (!silent) {
+        showToast(netMsg, 'error')
+        console.error('[API Network/CORS Error]', err)
+      }
     }
     throw err
   }
@@ -242,6 +245,28 @@ export const api = {
     })
   },
 
+  // Uploaded B-Roll clips ("Klip saya")
+  getUserClips: (projectId) =>
+    apiRequest(`/projects/${projectId}/user-clips`, { method: 'GET' }),
+  uploadUserClip: (projectId, file) => {
+    const formData = new FormData()
+    formData.append('file', file)
+    return apiRequest(`/projects/${projectId}/user-clips`, {
+      method: 'POST',
+      body: formData,
+    })
+  },
+  renameUserClip: (clipId, displayName) =>
+    apiRequest(`/user-clips/${clipId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ display_name: displayName }),
+    }),
+  deleteUserClip: (clipId, force = false) =>
+    apiRequest(`/user-clips/${clipId}${force ? '?force=true' : ''}`, {
+      method: 'DELETE',
+      silent: true,
+    }),
+
   // Multimodal Audio-Context B-Roll Matcher
   generateAutoBroll: (projectId, formData) =>
     apiRequest(`/projects/${projectId}/auto-broll`, {
@@ -286,6 +311,13 @@ export const api = {
     if (params.orientation) query.set('orientation', params.orientation)
     return apiRequest(`/search/broll?${query.toString()}`, { method: 'GET' })
   },
+  getBrollSuggestions: (q) =>
+    apiRequest(`/search/broll/suggestions?q=${encodeURIComponent(q)}`, {
+      method: 'GET',
+      silent: true,
+    }),
+  getBrollStreamToken: (brollId) =>
+    apiRequest(`/b-roll/${brollId}/stream-token`, { method: 'GET', silent: true }),
   addTimelineFromSearch: (projectId, payload) =>
     apiRequest(`/projects/${projectId}/timeline/from-search`, {
       method: 'POST',
@@ -310,6 +342,10 @@ export const api = {
     apiRequest(`/projects/${projectId}/exports`, { method: 'GET' }),
   downloadExport: (jobId) =>
     apiRequest(`/exports/${jobId}/download`, { method: 'GET' }),
+  getExportCredits: (projectId) =>
+    apiRequest(`/projects/${projectId}/export/credits`, { method: 'GET', silent: true }),
+  downloadExportCredits: (projectId) =>
+    apiRequest(`/projects/${projectId}/export/credits/download`, { method: 'GET' }),
 
   // Admin Assets
   getAssets: () => apiRequest('/assets', { method: 'GET' }),

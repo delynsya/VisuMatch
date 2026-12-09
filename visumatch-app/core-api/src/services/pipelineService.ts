@@ -12,13 +12,30 @@ export class PipelineService {
         provider_name: { in: ['gemini', 'openai', 'llm'] },
         is_active: true,
       },
+      // Always use the newest active row, never a stale/inactive one.
+      orderBy: { config_id: 'desc' },
     });
 
-    if (!configRow) return undefined;
+    if (!configRow) {
+      debugLog('llm-key', 'key tidak ditemukan (tidak ada baris API_Configurations aktif)');
+      return undefined;
+    }
+
     try {
-      return decrypt(configRow.api_key);
+      const decrypted = decrypt(configRow.api_key).trim();
+      if (!decrypted) {
+        debugLog('llm-key', 'key gagal didekripsi', {
+          config_id: configRow.config_id,
+          reason: 'hasil kosong',
+        });
+        return undefined;
+      }
+      debugLog('llm-key', 'key ditemukan', { config_id: configRow.config_id });
+      return decrypted;
     } catch {
-      return configRow.api_key;
+      // Never log the stored value or the encryption key.
+      debugLog('llm-key', 'key gagal didekripsi', { config_id: configRow.config_id });
+      return undefined;
     }
   }
 

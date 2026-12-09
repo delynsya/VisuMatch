@@ -4,7 +4,9 @@ import {
   AlignLeft,
   AlignRight,
   Blend,
+  ExternalLink,
   Film,
+  Info,
   LoaderCircle,
   Scissors,
   Search,
@@ -18,6 +20,15 @@ import {
 } from 'lucide-vue-next'
 import { TEXT_ALIGNMENTS, TEXT_FONTS, TEXT_PRESETS } from '../../utils/textOverlay'
 import { resolveTransitionPreset } from '../../utils/transitions'
+import {
+  isAttributionRequired,
+  isShareAlike,
+  licenseLabel,
+  safeExternalUrl,
+  safeMediaUrl,
+  sourceLabel,
+  stripExternalText,
+} from '../../utils/externalText'
 
 const props = defineProps({
   selectedClip: { type: Object, default: null },
@@ -95,6 +106,25 @@ const transitionDuration = (value) =>
   )
 
 const transitionSeconds = (value) => transitionDuration(value).toFixed(1)
+
+const brollTitle = () => stripExternalText(props.selectedClip?.b_roll?.title, 160)
+const brollCreator = () => stripExternalText(props.selectedClip?.b_roll?.creator, 160)
+const brollLicense = () => licenseLabel(props.selectedClip?.b_roll)
+const brollLicenseUrl = () => safeExternalUrl(props.selectedClip?.b_roll?.license_url)
+const brollSourceUrl = () => safeExternalUrl(props.selectedClip?.b_roll?.source_page_url)
+const brollRightsNotice = () => stripExternalText(props.selectedClip?.b_roll?.rights_notice, 300)
+const brollProvider = () => sourceLabel(props.selectedClip?.b_roll?.provider)
+const brollNeedsAttribution = () => isAttributionRequired(props.selectedClip?.b_roll)
+const brollShareAlike = () => isShareAlike(props.selectedClip?.b_roll)
+const hasBrollMetadata = () =>
+  Boolean(
+    props.selectedClip?.b_roll &&
+      (brollTitle() ||
+        brollCreator() ||
+        brollLicense() ||
+        brollSourceUrl() ||
+        brollRightsNotice()),
+  )
 </script>
 
 <template>
@@ -485,7 +515,12 @@ const transitionSeconds = (value) => transitionDuration(value).toFixed(1)
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0">
                 <p class="truncate text-sm font-medium text-ink">
-                  {{ selectedClip.b_roll?.search_query || selectedClip.asset?.title || 'Klip B-Roll' }}
+                  {{
+                    selectedClip.b_roll?.search_query ||
+                    selectedClip.user_clip?.display_name ||
+                    selectedClip.asset?.title ||
+                    'Klip B-Roll'
+                  }}
                 </p>
                 <p class="mt-0.5 font-mono text-[10px] text-mist">
                   EDL {{ selectedClip.edl_id }} · {{ selectedClip.start_pos.toFixed(1) }}–{{ selectedClip.end_pos.toFixed(1) }}s
@@ -494,12 +529,14 @@ const transitionSeconds = (value) => transitionDuration(value).toFixed(1)
               <span
                 class="shrink-0 rounded-chip border px-1.5 py-0.5 text-[9px] uppercase"
                 :class="
-                  selectedClip.asset_id
-                    ? 'border-moss/40 bg-moss/15 text-moss'
-                    : 'border-ochre/40 bg-ochre/15 text-ochre'
+                  selectedClip.user_clip
+                    ? 'border-brand/40 bg-brand/15 text-brand'
+                    : selectedClip.asset_id
+                      ? 'border-moss/40 bg-moss/15 text-moss'
+                      : 'border-ochre/40 bg-ochre/15 text-ochre'
                 "
               >
-                {{ selectedClip.asset_id ? 'Internal' : 'Eksternal' }}
+                {{ selectedClip.user_clip ? 'Klip saya' : selectedClip.asset_id ? 'Internal' : 'Eksternal' }}
               </span>
             </div>
             <div v-if="selectedClip.b_roll?.mood" class="mt-2 flex items-center gap-1.5">
@@ -508,7 +545,10 @@ const transitionSeconds = (value) => transitionDuration(value).toFixed(1)
                 {{ selectedClip.b_roll.mood }}
               </span>
             </div>
-            <div class="mt-2 space-y-1 rounded-chip bg-deep/40 px-2 py-1.5 text-[10px] leading-relaxed">
+            <div
+              v-if="!selectedClip.user_clip"
+              class="mt-2 space-y-1 rounded-chip bg-deep/40 px-2 py-1.5 text-[10px] leading-relaxed"
+            >
               <p class="text-mist">
                 Keyword dicari:
                 <span class="break-words font-medium text-ink">
@@ -522,6 +562,80 @@ const transitionSeconds = (value) => transitionDuration(value).toFixed(1)
                 </span>
               </p>
             </div>
+          </div>
+
+          <div
+            v-if="hasBrollMetadata()"
+            class="rounded-card border border-edge bg-raise/50 p-3"
+          >
+            <div class="mb-2 flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5">
+                <Info class="h-3.5 w-3.5 text-mist" />
+                <span class="text-[11px] font-semibold uppercase tracking-wide text-mist">
+                  Sumber &amp; lisensi
+                </span>
+              </div>
+              <span class="rounded-chip border border-edge bg-panel px-1.5 py-0.5 text-[9px] text-mist">
+                {{ brollProvider() }}
+              </span>
+            </div>
+
+            <div class="space-y-1.5 text-[10px] leading-relaxed">
+              <p v-if="brollTitle()" class="break-words text-mist">
+                Judul: <span class="font-medium text-ink">{{ brollTitle() }}</span>
+              </p>
+              <p v-if="brollCreator()" class="break-words text-mist">
+                Pembuat: <span class="font-medium text-ink">{{ brollCreator() }}</span>
+              </p>
+              <p v-if="brollLicense()" class="break-words text-mist">
+                Lisensi:
+                <a
+                  v-if="brollLicenseUrl()"
+                  :href="brollLicenseUrl()"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex items-center gap-0.5 font-medium text-brand underline hover:brightness-125"
+                >
+                  {{ brollLicense() }}
+                  <ExternalLink class="h-2.5 w-2.5" />
+                </a>
+                <span v-else class="font-medium text-ink">{{ brollLicense() }}</span>
+              </p>
+              <p v-if="brollSourceUrl()" class="break-words text-mist">
+                Halaman sumber:
+                <a
+                  :href="brollSourceUrl()"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex items-center gap-0.5 font-medium text-brand underline hover:brightness-125"
+                >
+                  Buka sumber
+                  <ExternalLink class="h-2.5 w-2.5" />
+                </a>
+              </p>
+            </div>
+
+            <div class="mt-2 flex flex-wrap gap-1">
+              <span
+                v-if="brollNeedsAttribution()"
+                class="rounded-chip border border-ochre/50 bg-ochre/10 px-1.5 py-0.5 text-[9px] font-medium text-ochre"
+              >
+                Perlu atribusi
+              </span>
+              <span
+                v-if="brollShareAlike()"
+                class="rounded-chip border border-signal/50 bg-signal/10 px-1.5 py-0.5 text-[9px] font-medium text-signal"
+              >
+                CC BY-SA · share alike
+              </span>
+            </div>
+
+            <p
+              v-if="brollRightsNotice()"
+              class="mt-2 rounded-chip bg-deep/40 px-2 py-1.5 text-[10px] leading-relaxed text-ochre/90"
+            >
+              {{ brollRightsNotice() }}
+            </p>
           </div>
 
           <div class="rounded-card border border-edge bg-raise/50 p-3">
@@ -653,7 +767,7 @@ const transitionSeconds = (value) => transitionDuration(value).toFixed(1)
             </p>
           </div>
 
-          <div class="rounded-card border border-edge bg-raise/50 p-3">
+          <div v-if="!selectedClip.user_clip" class="rounded-card border border-edge bg-raise/50 p-3">
             <div class="mb-2 flex items-center gap-1.5">
               <Sparkles class="h-3.5 w-3.5 text-brand" />
               <span class="text-[11px] font-semibold uppercase tracking-wide text-mist">
@@ -692,9 +806,9 @@ const transitionSeconds = (value) => transitionDuration(value).toFixed(1)
               >
                 <div class="relative aspect-video bg-deep">
                   <img
-                    v-if="item.thumbnail_url"
-                    :src="item.thumbnail_url"
-                    :alt="item.title"
+                    v-if="safeMediaUrl(item.thumbnail_url)"
+                    :src="safeMediaUrl(item.thumbnail_url)"
+                    :alt="stripExternalText(item.title, 80)"
                     class="h-full w-full object-cover"
                     loading="lazy"
                   />
@@ -711,7 +825,7 @@ const transitionSeconds = (value) => transitionDuration(value).toFixed(1)
                   </span>
                 </div>
                 <p class="truncate px-1.5 py-1 text-[9px] text-mist">
-                  {{ item.title || 'Alternatif' }}
+                  {{ stripExternalText(item.title, 80) || 'Alternatif' }}
                 </p>
                 <p v-if="item.tags?.length" class="truncate px-1.5 pb-1 text-[8px] text-mist/70">
                   {{ item.tags.slice(0, 4).join(', ') }}
