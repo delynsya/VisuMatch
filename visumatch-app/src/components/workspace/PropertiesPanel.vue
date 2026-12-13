@@ -29,6 +29,7 @@ import {
   sourceLabel,
   stripExternalText,
 } from '../../utils/externalText'
+import { describeBrollMatch } from '../../utils/brollMatch'
 
 const props = defineProps({
   selectedClip: { type: Object, default: null },
@@ -108,6 +109,16 @@ const transitionDuration = (value) =>
 const transitionSeconds = (value) => transitionDuration(value).toFixed(1)
 
 const brollTitle = () => stripExternalText(props.selectedClip?.b_roll?.title, 160)
+const brollMatch = () => {
+  const broll = props.selectedClip?.b_roll
+  if (!broll) return null
+  return describeBrollMatch(broll.search_query, broll.tags, broll.title)
+}
+const brollMatchReason = () => {
+  const match = brollMatch()
+  if (!match) return '—'
+  return match.matchedTags.length ? match.matchedTags.join(', ') : '—'
+}
 const brollCreator = () => stripExternalText(props.selectedClip?.b_roll?.creator, 160)
 const brollLicense = () => licenseLabel(props.selectedClip?.b_roll)
 const brollLicenseUrl = () => safeExternalUrl(props.selectedClip?.b_roll?.license_url)
@@ -516,9 +527,10 @@ const hasBrollMetadata = () =>
               <div class="min-w-0">
                 <p class="truncate text-sm font-medium text-ink">
                   {{
-                    selectedClip.b_roll?.search_query ||
+                    selectedClip.b_roll?.title ||
                     selectedClip.user_clip?.display_name ||
                     selectedClip.asset?.title ||
+                    selectedClip.b_roll?.search_query ||
                     'Klip B-Roll'
                   }}
                 </p>
@@ -550,15 +562,34 @@ const hasBrollMetadata = () =>
               class="mt-2 space-y-1 rounded-chip bg-deep/40 px-2 py-1.5 text-[10px] leading-relaxed"
             >
               <p class="text-mist">
-                Keyword dicari:
+                Keyword:
                 <span class="break-words font-medium text-ink">
                   {{ selectedClip.b_roll?.search_query || '—' }}
                 </span>
               </p>
               <p class="text-mist">
-                Tags video:
+                Judul asli:
+                <span class="break-words font-medium text-ink">
+                  {{ brollTitle() || '—' }}
+                </span>
+              </p>
+              <p class="text-mist">
+                Tags asli:
                 <span class="break-words font-medium text-ink">
                   {{ selectedClip.b_roll?.tags || '—' }}
+                </span>
+              </p>
+              <p class="text-mist">
+                Cocok karena:
+                <span class="break-words font-medium text-ink">{{ brollMatchReason() }}</span>
+              </p>
+              <p class="text-mist">
+                Jenis kecocokan:
+                <span
+                  class="font-medium"
+                  :class="brollMatch()?.matchType === 'langsung' ? 'text-brand' : 'text-ochre'"
+                >
+                  {{ brollMatch()?.matchType || '—' }}
                 </span>
               </p>
             </div>

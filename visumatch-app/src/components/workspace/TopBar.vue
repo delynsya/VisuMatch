@@ -25,6 +25,7 @@ const props = defineProps({
   isSaved: { type: Boolean, default: false },
   isUploading: { type: Boolean, default: false },
   pipelineSteps: { type: Array, default: () => [] },
+  showPipelineStatus: { type: Boolean, default: true },
   leftCollapsed: { type: Boolean, default: false },
   rightCollapsed: { type: Boolean, default: false },
 })
@@ -143,7 +144,7 @@ const stateClass = (state) => {
       </div>
 
       <div
-        v-if="pipelineSteps.length"
+        v-if="showPipelineStatus && pipelineSteps.length"
         class="ml-2 hidden items-center gap-2 rounded-chip border border-edge bg-raise/60 px-2.5 py-1 xl:flex"
         aria-label="Status pipeline"
       >

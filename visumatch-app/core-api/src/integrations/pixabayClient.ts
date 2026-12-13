@@ -31,9 +31,23 @@ export class PixabayClient implements ExternalSearchProvider {
   }
 
   async search(query: string, page = 1, perPage = 12, orientation = 'landscape'): Promise<BRollSearchResult[]> {
+    const { results } = await this.searchWithMeta(query, page, perPage, orientation);
+    return results;
+  }
+
+  /**
+   * Search plus total-hit metadata. Pixabay caps accessible results at 500 per
+   * query (totalHits), so callers can show "of N" and detect the API limit.
+   */
+  async searchWithMeta(
+    query: string,
+    page = 1,
+    perPage = 12,
+    orientation = 'landscape',
+  ): Promise<{ results: BRollSearchResult[]; total: number | null; capped: boolean }> {
     const trimmedQuery = (query || '').trim().slice(0, 100);
     if (!trimmedQuery) {
-      return [];
+      return { results: [], total: 0, capped: false };
     }
 
     const validatedPage = Math.max(1, Math.floor(Number(page) || 1));
@@ -63,8 +77,10 @@ export class PixabayClient implements ExternalSearchProvider {
       });
 
       const hits = response.data?.hits || [];
-      debugLog('pixabay', 'response received', { q: trimmedQuery, hits: hits.length });
-      return hits.map((hit: any) => {
+      const totalHits = Number(response.data?.totalHits);
+      const total = Number.isFinite(totalHits) ? totalHits : null;
+      debugLog('pixabay', 'response received', { q: trimmedQuery, hits: hits.length, totalHits });
+      const results = hits.map((hit: any) => {
         const videos = hit.videos || {};
         const chosenVideo = videos.medium?.url ? videos.medium : (videos.small?.url ? videos.small : null);
         const previewUrl = chosenVideo?.url || videos.large?.url || videos.tiny?.url || '';
@@ -86,6 +102,7 @@ export class PixabayClient implements ExternalSearchProvider {
           tags,
         };
       });
+      return { results, total, capped: total !== null && total > 500 };
     } catch (err: any) {
       if (err instanceof AppError) {
         throw err;

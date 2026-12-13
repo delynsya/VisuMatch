@@ -62,6 +62,16 @@ class STTFailedException(ServiceException):
         )
 
 
+class ModelNotLoadedException(ServiceException):
+    def __init__(self, reason: Optional[str] = None):
+        detail = reason or "Whisper model is not loaded"
+        super().__init__(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="MODEL_NOT_LOADED",
+            message=f"Model Whisper belum dimuat: {detail}"
+        )
+
+
 class LLMUnavailableException(ServiceException):
     def __init__(self, message: str = "LLM provider is currently unavailable or timed out"):
         super().__init__(

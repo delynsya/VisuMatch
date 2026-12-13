@@ -47,12 +47,23 @@ export class PexelsClient implements ExternalSearchProvider {
   }
 
   async search(query: string, page = 1, perPage = 12, orientation = 'landscape'): Promise<BRollSearchResult[]> {
+    const { results } = await this.searchWithMeta(query, page, perPage, orientation);
+    return results;
+  }
+
+  /** Search plus `total_results` so callers can paginate and show totals. */
+  async searchWithMeta(
+    query: string,
+    page = 1,
+    perPage = 12,
+    orientation = 'landscape',
+  ): Promise<{ results: BRollSearchResult[]; total: number | null }> {
     const apiKey = await this.getActiveApiKey();
     if (!apiKey) {
       throw new Error('EXTERNAL_PROVIDER_NOT_CONFIGURED');
     }
 
-    const response = await axios.get('https://api.pexels.com/videos/search', {
+    const response = await axios.get('https://api.pexels.com/v1/videos/search', {
       headers: {
         Authorization: apiKey,
       },
@@ -66,7 +77,8 @@ export class PexelsClient implements ExternalSearchProvider {
     });
 
     const videos = response.data?.videos || [];
-    return videos.map((video: any) => {
+    const totalResults = Number(response.data?.total_results);
+    const results = videos.map((video: any) => {
       // Find best video file for preview
       const videoFile = video.video_files?.find((f: any) => f.quality === 'sd' || f.quality === 'hd') || video.video_files?.[0];
       return {
@@ -82,6 +94,11 @@ export class PexelsClient implements ExternalSearchProvider {
         tags: video.tags?.map((t: any) => t.name || t) || [],
       };
     });
+
+    return {
+      results,
+      total: Number.isFinite(totalResults) ? totalResults : null,
+    };
   }
 }
 

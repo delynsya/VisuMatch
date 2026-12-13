@@ -8,15 +8,19 @@ const STATE_VERSION = 4
 const MIN_AUDIO_LENGTH = 0.2
 const MIN_TEXT_LENGTH = 0.2
 const MAX_TEXT_LENGTH = 500
-const DEFAULT_VIDEO_TRACK_ID = 'V2'
+const DEFAULT_VIDEO_TRACK_ID = 'V1'
 
 const storageKey = (projectId) => `${STORAGE_PREFIX}.${projectId}`
 
+const TEXT_TRACK_DEFAULT = { id: 'T1', kind: 'text', name: 'T1', order: 0, hidden: false, locked: false }
+const AUDIO_TRACK_DEFAULT = { id: 'A1', kind: 'audio', name: 'A1', order: 0, hidden: false, locked: false }
+
+// Only V1 exists by default. V2+ is created on demand (user "Tambah track" or
+// "Tambahkan di track lain"), or when loading a project whose clips reference it.
 const defaultTracks = () => [
   { id: 'V1', kind: 'video', name: 'V1', order: 1, hidden: false, locked: false },
-  { id: 'V2', kind: 'video', name: 'V2', order: 2, hidden: false, locked: false },
-  { id: 'T1', kind: 'text', name: 'T1', order: 0, hidden: false, locked: false },
-  { id: 'A1', kind: 'audio', name: 'A1', order: 0, hidden: false, locked: false },
+  { ...TEXT_TRACK_DEFAULT },
+  { ...AUDIO_TRACK_DEFAULT },
 ]
 
 let clipCounter = 0
@@ -234,8 +238,8 @@ export function useEditorState() {
       const sanitized = state.tracks.map((track, index) => sanitizeTrack(track, index))
       const hasText = sanitized.some((track) => track.kind === 'text')
       const hasAudio = sanitized.some((track) => track.kind === 'audio')
-      if (!hasText) sanitized.push({ ...defaultTracks()[2] })
-      if (!hasAudio) sanitized.push({ ...defaultTracks()[3] })
+      if (!hasText) sanitized.push({ ...TEXT_TRACK_DEFAULT })
+      if (!hasAudio) sanitized.push({ ...AUDIO_TRACK_DEFAULT })
       tracks.value = sanitized
     } else {
       tracks.value = defaultTracks()

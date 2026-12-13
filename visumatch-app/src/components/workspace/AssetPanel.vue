@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import {
   Blend,
+  Captions,
   Film,
   FolderArchive,
   LoaderCircle,
@@ -33,6 +34,7 @@ import {
   stripExternalText,
   visibleWarnings as toVisibleWarnings,
 } from '../../utils/externalText'
+import { describeBrollMatch } from '../../utils/brollMatch'
 
 const props = defineProps({
   activeTab: { type: String, default: 'ai' },
@@ -55,6 +57,7 @@ const props = defineProps({
   arollMedia: { type: Object, default: null },
   selectedClip: { type: Object, default: null },
   isGeneratingBroll: { type: Boolean, default: false },
+  hasAudioClips: { type: Boolean, default: false },
   textClips: { type: Array, default: () => [] },
   selectedTextClip: { type: Object, default: null },
 })
@@ -77,6 +80,7 @@ const emit = defineEmits([
   'add-text',
   'select-text',
   'apply-transition',
+  'open-auto-subtitle',
 ])
 
 const searchInput = ref(null)
@@ -118,6 +122,40 @@ const cardSource = (item) => sourceLabel(item.provider || item.source)
 const cardLicense = (item) => licenseLabel(item)
 const cardNeedsAttribution = (item) => isAttributionRequired(item)
 const cardRightsNotice = (item) => stripExternalText(item.rights_notice, 240)
+
+// AI-tab cards show the original title (not the search keyword), use the
+// thumbnail image (not the first video frame) and explain the match on hover.
+const failedThumbs = ref(new Set())
+const markThumbFailed = (id) => {
+  const next = new Set(failedThumbs.value)
+  next.add(id)
+  failedThumbs.value = next
+}
+const aiClipTitle = (clip) =>
+  stripExternalText(clip.b_roll?.title, 120) || clip.asset?.title || 'Klip AI'
+const aiClipThumb = (clip) => safeMediaUrl(clip.b_roll?.thumbnail_url)
+const aiClipTooltip = (clip) => {
+  const broll = clip.b_roll
+  if (!broll) return aiClipTitle(clip)
+  const match = describeBrollMatch(broll.search_query, broll.tags, broll.title)
+  return [
+    `Keyword: ${broll.search_query || '—'}`,
+    `Judul asli: ${stripExternalText(broll.title, 160) || '—'}`,
+    `Tags asli: ${stripExternalText(broll.tags, 200) || '—'}`,
+    `Cocok karena: ${match.matchedTags.length ? match.matchedTags.join(', ') : '—'}`,
+    `Jenis kecocokan: ${match.matchType}`,
+  ].join('\n')
+}
+const searchItemTooltip = (item) => {
+  const match = describeBrollMatch(props.searchQuery, item.tags, item.title)
+  return [
+    `Keyword: ${props.searchQuery || '—'}`,
+    `Judul asli: ${stripExternalText(item.title, 160) || '—'}`,
+    `Tags asli: ${stripExternalText(Array.isArray(item.tags) ? item.tags.join(', ') : item.tags, 200) || '—'}`,
+    `Cocok karena: ${match.matchedTags.length ? match.matchedTags.join(', ') : '—'}`,
+    `Jenis kecocokan: ${match.matchType}`,
+  ].join('\n')
+}
 
 const suggestionNotice =
   'Nama orang atau karakter film biasanya tidak tersedia di stok video gratis. Coba kata umum:'
@@ -331,15 +369,17 @@ const deleteClip = (clip) => emit('delete-user-clip', clip)
         <div class="flex items-center justify-between gap-2">
           <div>
             <p class="text-sm font-medium text-ink">Hasil AI</p>
-            <p class="text-[11px] text-mist">{{ aiClips.length }} klip di track V2</p>
+            <p class="text-[11px] text-mist">{{ aiClips.length }} klip di track V1</p>
           </div>
           <button
             type="button"
-            class="flex h-8 items-center gap-1.5 rounded-chip border border-brand/40 bg-brand/15 px-2.5 text-[11px] font-medium text-brand transition-colors hover:bg-brand/25"
+            class="flex h-8 items-center gap-1.5 rounded-chip border border-brand/40 bg-brand/15 px-2.5 text-[11px] font-medium text-brand transition-colors hover:bg-brand/25 disabled:cursor-not-allowed disabled:opacity-40"
+            :disabled="!hasAudioClips"
+            :title="hasAudioClips ? 'Generate B-Roll dari audio hasil suntingan' : 'Tambahkan klip audio dulu'"
             @click="emit('open-ai')"
           >
             <WandSparkles class="h-3.5 w-3.5" />
-            <span>Buat</span>
+            <span>Generate</span>
           </button>
         </div>
 
@@ -348,11 +388,23 @@ const deleteClip = (clip) => emit('delete-user-clip', clip)
           <span class="text-xs text-mist">Menyusun B-Roll AI...</span>
         </div>
 
-        <div v-else-if="aiClips.length === 0" class="rounded-card border border-dashed border-edge p-6 text-center">
+        <div v-else-if="aiClips.length === 0" class="rounded-card border border-dashed border-edge p-5 text-center">
           <Sparkles class="mx-auto mb-2 h-6 w-6 text-mist" />
           <p class="text-sm font-medium text-ink">Belum ada B-Roll AI</p>
           <p class="mt-1 text-[11px] leading-relaxed text-mist">
-            Buat B-Roll otomatis dari audio, lalu sunting hasilnya di timeline.
+            Sunting lagu dulu (trim, split, geser), lalu buat B-Roll dari bagian audio yang masih dipakai.
+          </p>
+          <button
+            type="button"
+            class="mt-3 flex h-9 w-full items-center justify-center gap-1.5 rounded-chip bg-brand px-3 text-xs font-semibold text-deep transition-colors hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
+            :disabled="!hasAudioClips"
+            @click="emit('open-ai')"
+          >
+            <WandSparkles class="h-3.5 w-3.5" />
+            Generate B-Roll
+          </button>
+          <p v-if="!hasAudioClips" class="mt-2 text-[10px] leading-relaxed text-mist">
+            Tambahkan klip audio ke timeline terlebih dahulu.
           </p>
         </div>
 
@@ -367,20 +419,22 @@ const deleteClip = (clip) => emit('delete-user-clip', clip)
                 ? 'border-brand'
                 : 'border-edge hover:border-mist/60'
             "
+            :title="aiClipTooltip(clip)"
             @dragstart="onDragStart($event, aiClipPayload(clip))"
             @click="emit('select-clip', clip)"
           >
             <div class="relative aspect-video overflow-hidden bg-deep">
-              <video
-                v-if="resolveClipPreviewUrl(clip)"
-                :src="resolveClipPreviewUrl(clip)"
+              <img
+                v-if="aiClipThumb(clip) && !failedThumbs.has(clip.edl_id)"
+                :src="aiClipThumb(clip)"
+                :alt="aiClipTitle(clip)"
                 class="h-full w-full object-cover opacity-90"
-                muted
-                playsinline
-                preload="metadata"
-              ></video>
-              <div v-else class="flex h-full w-full items-center justify-center">
+                loading="lazy"
+                @error="markThumbFailed(clip.edl_id)"
+              />
+              <div v-else class="flex h-full w-full flex-col items-center justify-center gap-1 bg-raise/60">
                 <Film class="h-5 w-5 text-mist" />
+                <span class="text-[8px] uppercase tracking-wide text-mist/70">Tanpa pratinjau</span>
               </div>
               <span class="absolute left-1.5 top-1.5 rounded-chip bg-deep/85 px-1.5 py-0.5 text-[9px] uppercase text-mist">
                 {{ clip.b_roll?.mood || 'AI' }}
@@ -400,8 +454,15 @@ const deleteClip = (clip) => emit('delete-user-clip', clip)
                 </span>
               </button>
             </div>
-            <p class="truncate px-2 py-1.5 text-[11px] text-ink">
-              {{ clip.b_roll?.search_query || clip.asset?.title || 'Klip AI' }}
+            <p class="truncate px-2 py-1.5 text-[11px] text-ink" :title="aiClipTitle(clip)">
+              {{ aiClipTitle(clip) }}
+            </p>
+            <p
+              v-if="clip.b_roll?.search_query"
+              class="truncate px-2 pb-1.5 text-[9px] text-mist/80"
+              :title="`Keyword: ${clip.b_roll.search_query}`"
+            >
+              Keyword: {{ clip.b_roll.search_query }}
             </p>
           </div>
         </div>
@@ -500,6 +561,7 @@ const deleteClip = (clip) => emit('delete-user-clip', clip)
               v-for="item in searchResults"
               :key="`${item.source}-${item.id}`"
               draggable="true"
+              :title="searchItemTooltip(item)"
               class="group cursor-grab overflow-hidden rounded-card border border-edge bg-raise transition-colors hover:border-mist/60 active:cursor-grabbing"
               @dragstart="onDragStart($event, searchItemPayload(item))"
               @click="addSearchItem(item)"
@@ -826,6 +888,14 @@ const deleteClip = (clip) => emit('delete-user-clip', clip)
       </div>
 
       <div v-else class="space-y-3 p-3">
+        <button
+          type="button"
+          class="flex h-9 w-full items-center justify-center gap-1.5 rounded-chip border border-brand/40 bg-brand/15 text-xs font-semibold text-brand transition-colors hover:bg-brand/25"
+          @click="emit('open-auto-subtitle')"
+        >
+          <Captions class="h-3.5 w-3.5" />
+          Auto subtitle
+        </button>
         <button
           type="button"
           class="flex h-9 w-full items-center justify-center gap-1.5 rounded-chip border border-teal-tape/50 bg-teal-tape/20 text-xs font-semibold text-ink transition-colors hover:bg-teal-tape/30"

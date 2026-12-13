@@ -1,4 +1,4 @@
-import { aiClient } from '../integrations/aiClient.js';
+﻿import { aiClient } from '../integrations/aiClient.js';
 import { ExternalSearchProvider, BRollSearchResult } from '../integrations/pexelsClient.js';
 import { dynamicExternalSearchProvider } from '../integrations/externalSearchProvider.js';
 import { wikimediaClient } from '../integrations/broll/wikimediaClient.js';
@@ -11,9 +11,21 @@ import {
   isRelevantBrollResult,
   isRelevantToAnyQuery,
 } from './brollRelevance.js';
+import { getDisambiguation } from './queryDisambiguation.js';
 import { detectCopyrightCharacter } from './characterQuery.js';
+import { TtlCache } from '../integrations/broll/cache.js';
 import { config } from '../config/env.js';
 import { debugLog } from '../utils/debugLog.js';
+
+// Pixabay requires responses to be cached for 24 hours. Each SearchService
+// instance caches the finished (filtered) page per provider-set/query/page/
+// per_page/orientation and the query normalization, so repeated scrolling does
+// not re-hit the provider and Gemini/normalizeQuery runs at most once per query.
+// The caches are instance-scoped so different provider configurations (e.g.
+// tests) never share results.
+const PAGE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+const PIXABAY_MAX_RESULTS = 500;
 
 export type SearchSource =
   | 'all'
@@ -37,16 +49,29 @@ export interface SearchOptions {
 export interface SearchResponse {
   query: string;
   page: number;
+  perPage: number;
   results: BRollSearchResult[];
   warnings: string[];
   message?: string;
   suggestions?: string[];
+  /** Known total for the query, or null when the provider does not expose it. */
+  total: number | null;
+  /** Whether another page is likely available. */
+  hasMore: boolean;
+  /** Providers that contributed to this page. */
+  sources: string[];
+  /** Human-readable notes about provider limits (e.g. Pixabay's 500 cap). */
+  limits: string[];
 }
 
 interface ExternalSearchOutcome {
   results: NormalizedBrollClip[];
   queryUsed: string;
   warnings: string[];
+  total: number | null;
+  hasMore: boolean;
+  sources: string[];
+  limits: string[];
 }
 
 interface SourceSelection {
@@ -62,6 +87,13 @@ function isProviderNotConfigured(err: unknown): boolean {
 }
 
 export class SearchService {
+  private pageCache = new TtlCache<ExternalSearchOutcome>(PAGE_CACHE_TTL_MS, 1000);
+  private normalizeCache = new TtlCache<{
+    search_query_en: string;
+    tokens: string[];
+    source: string;
+  }>(PAGE_CACHE_TTL_MS, 500);
+
   constructor(
     private externalProvider: ExternalSearchProvider = dynamicExternalSearchProvider,
     private internalRepo: InternalSearchRepository = internalSearchRepository,
@@ -130,10 +162,15 @@ export class SearchService {
       return {
         query,
         page,
+        perPage,
         results: [],
         warnings: ['COPYRIGHT_CHARACTER_UNAVAILABLE'],
         message: `Tidak ada klip untuk "${query}". Karakter "${character.character}" tidak tersedia di stok video gratis. Coba kata umum seperti '${character.suggestions[0] || 'superhero costume'}'.`,
         suggestions: character.suggestions,
+        total: 0,
+        hasMore: false,
+        sources: [],
+        limits: [],
       };
     }
 
@@ -141,8 +178,23 @@ export class SearchService {
     selection.missing.forEach((name) => warnings.add(`SOURCE_DISABLED:${name}`));
 
     const fetchExternal = async (): Promise<ExternalSearchOutcome> => {
-      // Step 1: Normalize query via ai-service (3s timeout handled gracefully inside aiClient)
-      const normalized = await aiClient.normalizeQuery(query, language, llmApiKey);
+      // 24h page cache: one entry per provider-set/query/page/per_page/
+      // orientation/language. This satisfies Pixabay's caching requirement and
+      // keeps infinite scrolling from re-hitting the provider.
+      const cacheKey = `${source}|${query.trim().toLowerCase()}|${page}|${perPage}|${orientation}|${language}`;
+      const cached = this.pageCache.get(cacheKey);
+      if (cached) {
+        debugLog('search', 'page cache hit', { cacheKey });
+        return cached;
+      }
+
+      // Normalize at most once per query (cached across pages), never per page.
+      const normalizeKey = `${language}|${query.trim().toLowerCase()}`;
+      let normalized = this.normalizeCache.get(normalizeKey);
+      if (!normalized) {
+        normalized = await aiClient.normalizeQuery(query, language, llmApiKey);
+        this.normalizeCache.set(normalizeKey, normalized);
+      }
       const queryEn = (normalized.search_query_en || '').trim() || query.trim();
 
       debugLog('search', 'external search query', {
@@ -152,13 +204,24 @@ export class SearchService {
         queryEn,
       });
 
-      // Step 2: Search every configured legal source in isolation. Candidates
-      // are scored against the normalized original query so a broad match
-      // cannot smuggle in unrelated clips.
-      const candidates = [queryEn, ...buildBroadenedQueries(queryEn)];
+      // Static disambiguation works without any LLM call (important when
+      // MOCK_AI=true or Gemini falls back): "game" -> "video game" plus
+      // negative terms so cards/poker/casino/chess are rejected.
+      const disambiguation = getDisambiguation(query);
+      const preferredQuery = disambiguation.normalized.trim();
+      const negatives = disambiguation.negatives;
+
+      const candidates = Array.from(
+        new Set(
+          [queryEn, preferredQuery, ...buildBroadenedQueries(preferredQuery)].filter(Boolean),
+        ),
+      );
       let results: NormalizedBrollClip[] = [];
       let queryUsed = queryEn;
+      let rawCount = 0;
+      let stockTotal: number | null = null;
       const sourceWarnings = new Set<string>();
+      const limits = new Set<string>();
 
       for (let index = 0; index < candidates.length; index += 1) {
         const candidate = candidates[index];
@@ -175,6 +238,19 @@ export class SearchService {
             name: 'stock',
             run: async () => {
               try {
+                const metaClient = stockClient as unknown as {
+                  searchWithMeta?: (
+                    q: string,
+                    p: number,
+                    pp: number,
+                    o: string,
+                  ) => Promise<{ results: BRollSearchResult[]; total: number | null; capped?: boolean }>;
+                };
+                if (typeof metaClient.searchWithMeta === 'function') {
+                  const meta = await metaClient.searchWithMeta(candidate, page, perPage, orientation);
+                  stockTotal = meta.total ?? null;
+                  return this.filterStock(meta.results || [], selection.stockProvider);
+                }
                 const raw = await stockClient.search(candidate, page, perPage, orientation);
                 return this.filterStock(raw, selection.stockProvider);
               } catch (err) {
@@ -200,14 +276,11 @@ export class SearchService {
         const aggregated = await aggregateBrollSources(tasks);
         aggregated.warnings.forEach((warning) => sourceWarnings.add(warning));
 
-        // Score against both the original query and the AI-normalized query.
-        // Gemini may translate or expand a common word; accepting either keeps
-        // genuine Pixabay hits without relaxing the exact-match rules.
         const relevanceQueries = Array.from(
-          new Set([queryEn, query].map((value) => value.trim()).filter(Boolean)),
+          new Set([queryEn, query, preferredQuery].map((value) => value.trim()).filter(Boolean)),
         );
         const relevant = aggregated.results.filter((result) =>
-          isRelevantToAnyQuery(relevanceQueries, result),
+          isRelevantToAnyQuery(relevanceQueries, result, { negatives }),
         );
 
         debugLog('search', 'external search candidate', {
@@ -217,6 +290,7 @@ export class SearchService {
           failedSources: aggregated.failedSources,
         });
 
+        rawCount = Math.max(rawCount, aggregated.results.length);
         if (relevant.length > 0) {
           results = relevant;
           queryUsed = candidate;
@@ -224,13 +298,40 @@ export class SearchService {
         }
       }
 
+      if (
+        selection.stockProvider === 'pixabay' &&
+        stockTotal !== null &&
+        stockTotal >= PIXABAY_MAX_RESULTS
+      ) {
+        limits.add(`Pixabay membatasi maksimal ${PIXABAY_MAX_RESULTS} hasil per kueri.`);
+      }
+
+      const total = stockTotal;
+      const hasMore = total !== null ? page * perPage < total : rawCount >= perPage;
+      const sources = Array.from(
+        new Set(results.map((result) => String(result.provider || result.source || 'unknown'))),
+      );
+
+      const outcome: ExternalSearchOutcome = {
+        results,
+        queryUsed,
+        warnings: Array.from(sourceWarnings),
+        total,
+        hasMore,
+        sources,
+        limits: Array.from(limits),
+      };
+      this.pageCache.set(cacheKey, outcome);
+
       debugLog('search', 'external search result', {
         queryUsed,
         hits: results.length,
-        providers: Array.from(new Set(results.map((result) => result.provider))),
+        total,
+        hasMore,
+        providers: sources,
       });
 
-      return { results, queryUsed, warnings: Array.from(sourceWarnings) };
+      return outcome;
     };
 
     const fetchInternal = async (): Promise<BRollSearchResult[]> => {
@@ -245,21 +346,29 @@ export class SearchService {
       } catch (err: any) {
         warnings.add(`INTERNAL_SEARCH_FAILED: ${err.message}`);
       }
-      return this.finalize(query, page, internalResults, Array.from(warnings));
+      return this.finalize(query, page, perPage, internalResults, Array.from(warnings), {
+        hasMore: internalResults.length >= perPage,
+        sources: ['internal'],
+      });
     }
 
     if (source !== 'all') {
       try {
         const outcome = await fetchExternal();
         outcome.warnings.forEach((warning) => warnings.add(warning));
-        return this.finalize(query, page, outcome.results, Array.from(warnings));
+        return this.finalize(query, page, perPage, outcome.results, Array.from(warnings), {
+          total: outcome.total,
+          hasMore: outcome.hasMore,
+          sources: outcome.sources,
+          limits: outcome.limits,
+        });
       } catch (err: any) {
         if (err?.message === 'EXTERNAL_PROVIDER_NOT_CONFIGURED') {
           warnings.add('EXTERNAL_PROVIDER_NOT_CONFIGURED');
         } else {
           warnings.add(`EXTERNAL_SEARCH_FAILED: ${err?.message || 'Unknown error'}`);
         }
-        return this.finalize(query, page, [], Array.from(warnings));
+        return this.finalize(query, page, perPage, [], Array.from(warnings));
       }
     }
 
@@ -268,9 +377,21 @@ export class SearchService {
 
     let externalResults: NormalizedBrollClip[] = [];
     let internalResults: BRollSearchResult[] = [];
+    let extMeta: { total: number | null; hasMore: boolean; sources: string[]; limits: string[] } = {
+      total: null,
+      hasMore: false,
+      sources: [],
+      limits: [],
+    };
 
     if (extOutcome.status === 'fulfilled') {
       externalResults = extOutcome.value.results;
+      extMeta = {
+        total: extOutcome.value.total,
+        hasMore: extOutcome.value.hasMore,
+        sources: extOutcome.value.sources,
+        limits: extOutcome.value.limits,
+      };
       extOutcome.value.warnings.forEach((warning) => warnings.add(warning));
     } else {
       const reason = extOutcome.reason;
@@ -302,31 +423,39 @@ export class SearchService {
       if (internalResults[i]) pushUnique(internalResults[i]);
     }
 
-    return this.finalize(
-      query,
-      page,
-      combined.slice(0, perPage),
-      Array.from(warnings),
-    );
+    const combinedSources = Array.from(new Set([...extMeta.sources, 'internal']));
+    const internalHasMore = internalResults.length >= perPage;
+    return this.finalize(query, page, perPage, combined.slice(0, perPage), Array.from(warnings), {
+      total: extMeta.total,
+      hasMore: extMeta.hasMore || internalHasMore,
+      sources: combinedSources,
+      limits: extMeta.limits,
+    });
   }
 
   private finalize(
     query: string,
     page: number,
+    perPage: number,
     results: BRollSearchResult[],
     warnings: string[],
+    meta: { total?: number | null; hasMore?: boolean; sources?: string[]; limits?: string[] } = {},
   ): SearchResponse {
-    if (results.length > 0) {
-      return { query, page, results, warnings };
-    }
-
-    return {
+    const response: SearchResponse = {
       query,
       page,
+      perPage,
       results,
       warnings,
-      message: `Tidak ada klip untuk "${query}".`,
+      total: meta.total ?? null,
+      hasMore: meta.hasMore ?? false,
+      sources: meta.sources ?? [],
+      limits: meta.limits ?? [],
     };
+    if (results.length === 0) {
+      response.message = `Tidak ada klip untuk "${query}".`;
+    }
+    return response;
   }
 }
 

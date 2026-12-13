@@ -10,6 +10,8 @@ import PreviewPlayer from '../components/workspace/PreviewPlayer.vue'
 import PropertiesPanel from '../components/workspace/PropertiesPanel.vue'
 import Timeline from '../components/workspace/Timeline.vue'
 import BrollModal from '../components/workspace/BrollModal.vue'
+import AutoSubtitleDialog from '../components/workspace/AutoSubtitleDialog.vue'
+import WorkspaceOnboarding from '../components/workspace/WorkspaceOnboarding.vue'
 import ExportDialog from '../components/workspace/ExportDialog.vue'
 import PanelResizer from '../components/workspace/PanelResizer.vue'
 import { usePanelLayout } from '../composables/usePanelLayout'
@@ -28,6 +30,14 @@ import {
 } from '../utils/media'
 import { clamp } from '../utils/time'
 import { DEFAULT_TEXT_PRESET, textPresetStyle } from '../utils/textOverlay'
+import { prepareCuesForTimeline } from '../utils/subtitleTiming'
+import {
+  audioWindowsFingerprint,
+  buildAudioWindows,
+  defaultRangeForWindows,
+  findOverlappingWindows,
+  usedAudioSpan,
+} from '../utils/audioWindows'
 import {
   MAX_TRANSITION_DURATION,
   MIN_TRANSITION_DURATION,
@@ -99,6 +109,7 @@ const isUploading = ref(false)
 const isDraggingOver = ref(false)
 
 const isBrollModalOpen = ref(false)
+const isAutoSubtitleOpen = ref(false)
 const isExportDialogOpen = ref(false)
 const isGeneratingBroll = ref(false)
 const brollContextHint = ref('')
@@ -114,6 +125,16 @@ const brollAppend = ref(false)
 const brollAnalysis = ref(null)
 const brollWarnings = ref([])
 const brollError = ref('')
+const brollConflict = ref('')
+const brollUndoToken = ref(null)
+const isUndoingBroll = ref(false)
+const brollProgress = ref(0)
+const brollStage = ref('')
+const brollJobId = ref(null)
+const brollRangeTruncated = ref(false)
+const audioAnalysis = ref(null)
+let brollPollTimer = null
+let brollRequestToken = 0
 
 const SEARCH_SOURCE_KEY = 'visumatch_search_source'
 const SEARCH_SOURCES = ['all', 'pixabay', 'wikimedia', 'internet_archive', 'internal']
@@ -214,12 +235,27 @@ const visibleVideoTracks = computed(() =>
     .sort((a, b) => a.order - b.order),
 )
 
+// Audio windows = the parts of the song still used on the timeline. Generate
+// and (later) subtitles map source-time content through these windows.
+const generateAudioWindows = computed(() =>
+  buildAudioWindows(audioClips.value, arollMedia.value?.media_id ?? null),
+)
+const generateWindowSpan = computed(() => usedAudioSpan(generateAudioWindows.value))
+const generateWindowsOverlap = computed(() =>
+  findOverlappingWindows(generateAudioWindows.value),
+)
+const hasAudioClips = computed(() => (audioClips.value || []).length > 0)
+const showWorkspaceOnboarding = computed(
+  () => hasAudioClips.value && aiClips.value.length === 0 && textClips.value.length === 0,
+)
+const showPipelineStatus = computed(() => pipelineStatus.value.status !== 'idle')
+
 const activeVideoLayers = computed(() => {
   const time = currentTime.value
   const layers = []
   for (const track of visibleVideoTracks.value) {
     const clips = timeline.value
-      .filter((clip) => (clip.track_layer || 'V2') === track.id)
+      .filter((clip) => (clip.track_layer || 'V1') === track.id)
       .sort((a, b) => a.start_pos - b.start_pos)
     for (let index = 0; index < clips.length; index += 1) {
       const clip = clips[index]
@@ -298,9 +334,9 @@ const selectedClipSettings = computed(() =>
 
 const transitionContextFor = (clip) => {
   if (!clip) return null
-  const trackId = clip.track_layer || 'V2'
+  const trackId = clip.track_layer || 'V1'
   const clips = timeline.value
-    .filter((item) => (item.track_layer || 'V2') === trackId)
+    .filter((item) => (item.track_layer || 'V1') === trackId)
     .sort((a, b) => a.start_pos - b.start_pos)
   const index = clips.findIndex((item) => item.edl_id === clip.edl_id)
   if (index <= 0) return null
@@ -494,7 +530,7 @@ const loadTimeline = async () => {
     // New array identity re-renders previews with the freshly cached URLs.
     timeline.value = [...timeline.value]
     ensureVideoTracks(
-      timeline.value.map((clip) => clip.track_layer || 'V2'),
+      timeline.value.map((clip) => clip.track_layer || 'V1'),
       api,
     )
     if (selectedClip.value) {
@@ -697,15 +733,14 @@ const handleFileChange = async (event) => {
 const uploadARollFile = async (file) => {
   isUploading.value = true
   try {
+    // Upload only stores the file. No transcription, Gemini or B-Roll search is
+    // triggered here; the user edits the song first, then presses Generate.
     await api.uploadARoll(projectId.value, file)
-    showToast('A-Roll diunggah. Pipeline mulai berjalan', 'success')
-    pipelineStatus.value = {
-      stage: 'transcribe',
-      status: 'processing',
-      error_message: null,
-    }
-    startPolling()
+    showToast('Lagu tersimpan. Sunting lagu, lalu tekan Generate B-Roll.', 'success')
+    pipelineStatus.value = { stage: 'idle', status: 'idle', error_message: null }
+    stopPolling()
     await loadProjectDetail()
+    await loadTimeline()
     syncMedia(arollMedia.value, arollStreamUrl.value)
   } catch {
     // handled by api
@@ -722,20 +757,41 @@ const handleDrop = async (event) => {
   }
 }
 
+const loadAudioAnalysisStatus = async () => {
+  if (!projectId.value || !arollMedia.value) {
+    audioAnalysis.value = null
+    return
+  }
+  try {
+    audioAnalysis.value = await api.getAudioAnalysisStatus(
+      projectId.value,
+      arollMedia.value.media_id,
+    )
+  } catch {
+    audioAnalysis.value = null
+  }
+}
+
 const openBrollModal = () => {
   brollError.value = ''
   brollAnalysis.value = null
   brollWarnings.value = []
+  brollConflict.value = ''
   brollFile.value = null
   brollContextHint.value = ''
   const songDuration = Math.max(1, Number(arollMedia.value?.duration) || 60)
-  brollRangeStart.value = 0
-  brollRangeEnd.value = Math.min(60, songDuration)
+  const range = defaultRangeForWindows(generateAudioWindows.value)
+  brollRangeStart.value = range.start
+  brollRangeEnd.value =
+    range.end > range.start
+      ? range.end
+      : Math.min(60, songDuration)
+  brollRangeTruncated.value = range.truncated
   brollMaxClips.value = 12
   brollMinClipDuration.value = 3
   brollMaxClipDuration.value = 6
   brollAppend.value = false
-  brollDuration.value = brollRangeEnd.value - brollRangeStart.value
+  brollDuration.value = Math.max(0, brollRangeEnd.value - brollRangeStart.value)
   brollAspectRatio.value =
     project.value?.resolution === '720p'
       ? '9:16'
@@ -743,6 +799,7 @@ const openBrollModal = () => {
         ? '1:1'
         : '16:9'
   isBrollModalOpen.value = true
+  void loadAudioAnalysisStatus()
 }
 
 const closeBrollModal = () => {
@@ -750,25 +807,35 @@ const closeBrollModal = () => {
   isBrollModalOpen.value = false
 }
 
-const submitAutoBroll = async () => {
+const submitAutoBroll = async (strategy = 'auto') => {
   if (!projectId.value || isGeneratingBroll.value) return
 
-  if (!brollFile.value && brollContextHint.value.trim().length < 2) {
-    brollError.value =
-      'Unggah file audio/video atau isi judul lagu/suasana terlebih dahulu.'
+  const windows = generateAudioWindows.value
+  if (!brollFile.value && windows.length === 0) {
+    brollError.value = 'Tambahkan klip audio ke timeline terlebih dahulu.'
     return
   }
 
+  // Overlapping audio clips have no single "used part" order; the backend
+  // rejects them too. Fail fast with an actionable message.
+  if (!brollFile.value && generateWindowsOverlap.value.length > 0) {
+    brollError.value =
+      'Klip audio bertumpuk di timeline. Rapikan posisi klip audio (jangan saling menimpa) sebelum generate.'
+    return
+  }
+
+  // The Generate range is measured in TIMELINE seconds and limited to the span
+  // actually covered by used audio (the dialog defaults to the whole span).
+  const span = generateWindowSpan.value
+  const spanEnd = Math.max(2, Number(span.end) || 0)
   const songDuration = Math.max(1, Number(arollMedia.value?.duration) || 60)
-  const rangeStart = clamp(Number(brollRangeStart.value) || 0, 0, songDuration)
-  const rangeEnd = clamp(
-    Number(brollRangeEnd.value) || songDuration,
-    rangeStart + 2,
-    songDuration,
-  )
+  const rawStart = Number(brollRangeStart.value) || 0
+  const rawEnd = Number(brollRangeEnd.value) || spanEnd
+  const rangeStart = Math.min(Math.max(0, rawStart), Math.max(0, spanEnd - 2))
+  const rangeEnd = Math.min(spanEnd, Math.max(rangeStart + 2, rawEnd))
 
   if (rangeEnd - rangeStart < 2) {
-    brollError.value = 'Rentang generate minimal 2 detik dan tidak melebihi durasi lagu.'
+    brollError.value = 'Rentang generate minimal 2 detik dan tidak melebihi audio yang dipakai.'
     return
   }
 
@@ -776,6 +843,11 @@ const submitAutoBroll = async () => {
   brollError.value = ''
   brollWarnings.value = []
   brollAnalysis.value = null
+  brollConflict.value = ''
+  brollProgress.value = 2
+  brollStage.value = 'Memulai'
+  brollJobId.value = null
+  const requestToken = ++brollRequestToken
 
   const formData = new FormData()
   formData.append('contextHint', brollContextHint.value.trim())
@@ -786,37 +858,179 @@ const submitAutoBroll = async () => {
   formData.append('maxClips', String(Math.round(brollMaxClips.value) || 12))
   formData.append('minClipDuration', String(brollMinClipDuration.value || 3))
   formData.append('maxClipDuration', String(brollMaxClipDuration.value || 6))
-  formData.append('append', brollAppend.value ? 'true' : 'false')
+  formData.append('strategy', strategy)
   if (brollFile.value) {
+    // A file picked in the dialog is analysed in full; timeline windows do not
+    // apply to a different source file.
     formData.append('file', brollFile.value)
+  } else if (windows.length > 0) {
+    formData.append('mediaId', String(arollMedia.value?.media_id ?? ''))
+    formData.append('audioWindows', JSON.stringify(windows))
+    formData.append('audioFingerprint', audioWindowsFingerprint(windows))
+  }
+
+  const stopPolling = () => {
+    if (brollPollTimer) {
+      clearInterval(brollPollTimer)
+      brollPollTimer = null
+    }
+  }
+
+  const finish = () => {
+    stopPolling()
+    if (requestToken === brollRequestToken) {
+      isGeneratingBroll.value = false
+    }
+  }
+
+  const poll = async () => {
+    if (!brollJobId.value) return
+    try {
+      const job = await api.getAutoBrollJob(projectId.value, brollJobId.value)
+      if (requestToken !== brollRequestToken) return
+      brollProgress.value = job.progress ?? brollProgress.value
+      brollStage.value = job.stage || brollStage.value
+
+      if (job.status === 'done' && job.result) {
+        const res = job.result
+        brollAnalysis.value = res.analysis
+        brollWarnings.value = res.warnings || []
+        brollUndoToken.value = res.analysis?.undo_token || null
+        showToast('B-Roll AI berhasil disinkronkan ke timeline', 'success')
+        finish()
+        await loadTimeline()
+        await loadProjectDetail()
+      } else if (job.status === 'conflict') {
+        brollConflict.value = job.conflict_message || 'Rentang sudah berisi klip B-Roll.'
+        finish()
+      } else if (job.status === 'failed') {
+        brollError.value = job.error || 'Gagal membuat B-Roll AI.'
+        showToast(brollError.value, 'error')
+        finish()
+      } else if (job.status === 'cancelled') {
+        brollStage.value = 'Dibatalkan'
+        finish()
+      }
+    } catch (err) {
+      if (requestToken !== brollRequestToken) return
+      brollError.value = err?.message || 'Gagal memuat status B-Roll.'
+      finish()
+    }
   }
 
   try {
-    const res = await api.generateAutoBroll(projectId.value, formData)
-    brollAnalysis.value = res.analysis
-    brollWarnings.value = res.warnings || []
-    showToast('B-Roll AI berhasil disinkronkan ke track V2', 'success')
+    const res = await api.generateAutoBroll(projectId.value, formData, { silent: true })
+    if (requestToken !== brollRequestToken) return
+    brollJobId.value = res.job_id
+    stopPolling()
+    brollPollTimer = setInterval(poll, 1200)
+    void poll()
+  } catch (err) {
+    const code = err?.data?.error?.code
+    if (err?.status === 409 && code === 'TIMELINE_CONFLICT') {
+      brollConflict.value = err?.message || 'Rentang sudah berisi klip B-Roll.'
+    } else {
+      brollError.value = err?.message || 'Gagal membuat B-Roll AI.'
+      showToast(brollError.value, 'error')
+    }
+    finish()
+  }
+}
+
+const cancelBrollGeneration = async () => {
+  if (!projectId.value || !brollJobId.value) {
+    brollRequestToken += 1
+    isGeneratingBroll.value = false
+    return
+  }
+  try {
+    await api.cancelAutoBrollJob(projectId.value, brollJobId.value)
+  } catch {
+    // ignore
+  }
+  brollRequestToken += 1
+  if (brollPollTimer) {
+    clearInterval(brollPollTimer)
+    brollPollTimer = null
+  }
+  isGeneratingBroll.value = false
+  brollStage.value = 'Dibatalkan'
+}
+
+const resolveBrollConflict = (strategy) => {
+  brollConflict.value = ''
+  submitAutoBroll(strategy)
+}
+
+const cancelBrollConflict = () => {
+  brollConflict.value = ''
+}
+
+const handleUndoBroll = async () => {
+  if (!projectId.value || !brollUndoToken.value || isUndoingBroll.value) return
+  isUndoingBroll.value = true
+  try {
+    await api.undoAutoBroll(projectId.value, brollUndoToken.value)
+    brollUndoToken.value = null
+    brollAnalysis.value = null
+    brollWarnings.value = []
+    showToast('Generate B-Roll terakhir diurungkan', 'success')
     await loadTimeline()
     await loadProjectDetail()
   } catch (err) {
-    brollError.value = err?.message || 'Gagal membuat B-Roll AI.'
+    showToast(err?.message || 'Gagal mengurungkan generate B-Roll', 'error')
   } finally {
-    isGeneratingBroll.value = false
+    isUndoingBroll.value = false
+  }
+}
+
+const handleMoveAutoBrollToV1 = async () => {
+  if (!projectId.value) return
+  const ok = window.confirm(
+    'Pindahkan klip B-Roll OTOMATIS dari V2+ ke V1?\n\nKlip manual tidak disentuh. Klip yang bentrok dengan V1 dilewati. Tindakan ini bisa diurungkan.',
+  )
+  if (!ok) return
+  try {
+    const res = await api.moveAutoBrollToV1(projectId.value)
+    await loadTimeline()
+    const moved = Number(res?.moved) || 0
+    const skipped = Number(res?.skipped) || 0
+    if (moved === 0) {
+      showToast(
+        skipped > 0
+          ? `Tidak ada klip yang bisa dipindah (${skipped} bentrok dengan V1)`
+          : 'Tidak ada klip otomatis di V2+ untuk dipindah',
+        'info',
+      )
+      return
+    }
+    showToast(
+      `${moved} klip otomatis dipindah ke V1${skipped ? `, ${skipped} dilewati` : ''}`,
+      'success',
+    )
+    if (res?.undo_token && window.confirm(`Urungkan pemindahan ${moved} klip ke V1 sekarang?`)) {
+      await api.undoMoveAutoBrollToV1(projectId.value, res.undo_token)
+      await loadTimeline()
+      showToast('Pemindahan ke V1 diurungkan', 'info')
+    }
+  } catch (err) {
+    showToast(err?.message || 'Gagal memindahkan klip ke V1', 'error')
   }
 }
 
 const handleGenerateNextRange = () => {
-  const songDuration = Math.max(1, Number(arollMedia.value?.duration) || 60)
-  const start = Math.min(Number(brollRangeEnd.value) || 0, songDuration)
-  const end = Math.min(start + 60, songDuration)
+  const spanEnd = Math.max(1, Number(generateWindowSpan.value.end) || 0)
+  const start = Math.min(Number(brollRangeEnd.value) || 0, spanEnd)
+  const end = Math.min(start + 60, spanEnd)
   if (end - start < 2) {
-    showToast('Tidak ada rentang lagu tersisa untuk di-generate', 'info')
+    showToast('Tidak ada rentang audio terpakai yang tersisa untuk di-generate', 'info')
     return
   }
   brollRangeStart.value = start
   brollRangeEnd.value = end
-  brollAppend.value = true
-  submitAutoBroll()
+  brollRangeTruncated.value = false
+  // `auto` appends when the next range is free and asks for confirmation if not.
+  submitAutoBroll('auto')
 }
 
 const {
@@ -917,6 +1131,48 @@ const handleAddText = () => {
   if (created) {
     selectTextClip(created)
     showToast('Klip teks ditambahkan', 'success')
+  }
+}
+
+const openAutoSubtitle = () => {
+  isAutoSubtitleOpen.value = true
+}
+
+const closeAutoSubtitle = () => {
+  isAutoSubtitleOpen.value = false
+}
+
+// Apply reviewed subtitle lines as text clips. Cue times are measured against
+// the source audio, so map them through the A-Roll audio clip position/trim
+// before placing them on the timeline (preview and ASS export both read the
+// resulting timeline start/end, so they stay consistent).
+const handleApplySubtitles = ({ cues, shiftSeconds = 0 } = {}) => {
+  const list = Array.isArray(cues) ? cues : []
+  if (!list.length) return
+  const mainAudio =
+    audioClips.value.find((clip) => clip.mediaId === arollMedia.value?.media_id) ||
+    audioClips.value[0] ||
+    null
+  const placed = prepareCuesForTimeline(list, {
+    audioClip: mainAudio,
+    shiftSeconds: Number(shiftSeconds) || 0,
+  })
+  let added = 0
+  for (const cue of placed) {
+    const start = clamp(cue.start, 0, Math.max(0, maxTimelineDuration.value - 0.3))
+    const rawDuration = cue.end - cue.start
+    const duration = clamp(rawDuration > 0 ? rawDuration : 1, 0.5, 30)
+    const created = addTextClip(
+      { text: String(cue.text || '').slice(0, 500), start, duration, ...textPresetStyle(DEFAULT_TEXT_PRESET) },
+      api,
+    )
+    if (created) added += 1
+  }
+  if (added > 0) {
+    showToast(`${added} baris subtitle ditambahkan ke timeline`, 'success')
+    isAutoSubtitleOpen.value = false
+  } else {
+    showToast('Tidak ada baris subtitle yang bisa ditambahkan', 'info')
   }
 }
 
@@ -1083,7 +1339,7 @@ const handleDeleteTrack = async (track) => {
   }
 
   const trackVideoClips = timeline.value.filter(
-    (clip) => (clip.track_layer || 'V2') === track.id,
+    (clip) => (clip.track_layer || 'V1') === track.id,
   )
   const clipCount =
     track.kind === 'video'
@@ -1288,7 +1544,7 @@ const handleDeleteClip = async (edlId) => {
 const isClipTrackLocked = (clip) => {
   if (!clip) return false
   const track = tracks.value.find(
-    (item) => item.id === (clip.track_layer || 'V2'),
+    (item) => item.id === (clip.track_layer || 'V1'),
   )
   return Boolean(track?.locked)
 }
@@ -1499,7 +1755,7 @@ const handleSplitClip = async (target) => {
       source: clip.user_clip_id ? 'user_clip' : clip.asset_id ? 'internal' : 'external',
       start_pos: at,
       end_pos: originalEnd,
-      track_layer: clip.track_layer || 'V2',
+      track_layer: clip.track_layer || 'V1',
     }
     if (clip.user_clip_id) {
       payload.user_clip_id = clip.user_clip_id
@@ -1579,40 +1835,22 @@ const loadSuggestionsForQuery = async (query, backendSuggestions = []) => {
   }
 }
 
-const handleSearchBroll = async () => {
+const handleSearchBroll = () => {
   const query = searchQuery.value.trim()
   if (!query || query.length < 2) {
     showToast('Masukkan minimal 2 karakter pencarian', 'info')
     return
   }
-  isSearching.value = true
-  searchResults.value = []
-  searchWarnings.value = []
-  searchMessage.value = ''
-  searchSuggestions.value = []
-  try {
-    const res = await api.searchBroll({
+  // Open the dedicated results page, preserving the current project so clips
+  // can be added straight back to this timeline.
+  router.push({
+    name: 'search',
+    query: {
       q: query,
       source: searchSource.value,
-      per_page: 8,
-    })
-    const results = res.results || []
-    searchResults.value = results
-    searchWarnings.value = res.warnings || []
-    searchMessage.value = res.message || ''
-
-    // Suggestions are loaded asynchronously so the search itself is never
-    // delayed. They are only useful when results are empty or very few.
-    if (results.length < 3) {
-      void loadSuggestionsForQuery(query, res.suggestions || [])
-    } else {
-      searchSuggestions.value = []
-    }
-  } catch {
-    // handled by api
-  } finally {
-    isSearching.value = false
-  }
+      ...(projectId.value ? { project: String(projectId.value) } : {}),
+    },
+  })
 }
 
 const handleSearchSuggestion = (value) => {
@@ -1659,6 +1897,38 @@ const normalizeIncoming = (item) => {
   }
 }
 
+// Manual clips (search results, internal assets, drops) go to the video track
+// the user is working on: the track of the currently selected clip when it is a
+// video clip, otherwise the first video track (V1 by default). V2+ is only
+// created when the user adds a track explicitly.
+const resolveManualVideoTrack = () => {
+  const selected = selectedClip.value
+  if (selected) {
+    const trackId = selected.track_layer || 'V1'
+    const track = (tracks.value || []).find((item) => item.id === trackId && item.kind === 'video')
+    if (track) return trackId
+  }
+  const first = visibleVideoTracks.value[0]
+  return first ? first.id : 'V1'
+}
+
+// Find a free start on `trackId` at or after `desired` (no overlap with existing
+// clips on that track), for a clip of `length` seconds.
+const findFreeStartOnTrack = (trackId, desired, length = 5) => {
+  const clips = timeline.value
+    .filter((clip) => (clip.track_layer || 'V1') === trackId)
+    .sort((a, b) => a.start_pos - b.start_pos)
+  let start = Math.max(0, Number(desired) || 0)
+  const span = Math.max(0.3, Number(length) || 5)
+  for (const clip of clips) {
+    if (start + span <= clip.start_pos + 0.001) break
+    if (start < clip.end_pos && start + span > clip.start_pos) {
+      start = clip.end_pos
+    }
+  }
+  return clamp(start, 0, Math.max(0, maxTimelineDuration.value - 0.3))
+}
+
 const addNormalizedItem = async (incoming, startPos) => {
   if (!projectId.value) return
   const item = normalizeIncoming(incoming)
@@ -1669,10 +1939,13 @@ const addNormalizedItem = async (incoming, startPos) => {
   addingClipId.value =
     item.user_clip_id || item.asset_id || item.external_id || item.preview_url
   try {
+    const targetTrack = resolveManualVideoTrack()
+    const desired = Number.isFinite(Number(startPos)) ? Number(startPos) : 0
+    const freeStart = findFreeStartOnTrack(targetTrack, desired)
     const payload = {
       source: item.kind,
-      start_pos: startPos,
-      track_layer: 'V2',
+      start_pos: freeStart,
+      track_layer: targetTrack,
     }
     if (item.kind === 'external') {
       payload.provider = item.provider || 'pexels'
@@ -1703,19 +1976,21 @@ const addNormalizedItem = async (incoming, startPos) => {
   }
 }
 
-const lastClipEnd = () => {
-  const lastClip = [...timeline.value].sort((a, b) => b.end_pos - a.end_pos)[0]
-  return lastClip ? lastClip.end_pos : 0
+const trackEnd = (trackId) => {
+  const end = timeline.value
+    .filter((clip) => (clip.track_layer || 'V1') === trackId)
+    .reduce((acc, clip) => Math.max(acc, clip.end_pos), 0)
+  return end
 }
 
 const handleAddItem = async (item) => {
-  await addNormalizedItem(item, lastClipEnd())
+  await addNormalizedItem(item, trackEnd(resolveManualVideoTrack()))
 }
 
 const handleAddInternalToTimeline = async (asset) => {
   await addNormalizedItem(
     { kind: 'internal', asset_id: asset.asset_id, title: asset.title },
-    lastClipEnd(),
+    trackEnd(resolveManualVideoTrack()),
   )
 }
 
@@ -1789,6 +2064,9 @@ const assetPanelRef = ref(null)
 
 const handleGlobalKeydown = (event) => {
   if (settingsModal.isOpen.value) return
+
+  // The subtitle dialog owns the keyboard (typing in review fields).
+  if (isAutoSubtitleOpen.value) return
 
   if (isBrollModalOpen.value) {
     if (event.key === 'Escape') {
@@ -1937,6 +2215,7 @@ onUnmounted(() => {
       :is-saved="isSaved"
       :is-uploading="isUploading"
       :pipeline-steps="pipelineSteps"
+      :show-pipeline-status="showPipelineStatus"
       :left-collapsed="leftCollapsed"
       :right-collapsed="rightCollapsed"
       @back="router.push('/dashboard')"
@@ -1973,6 +2252,15 @@ onUnmounted(() => {
       </button>
     </div>
 
+    <WorkspaceOnboarding
+      v-if="showWorkspaceOnboarding"
+      :is-generating="isGeneratingBroll"
+      :window-count="generateAudioWindows.length"
+      :used-duration="generateWindowSpan.totalDuration"
+      @generate="openBrollModal"
+      @subtitle="openAutoSubtitle"
+    />
+
     <div class="flex min-h-0 flex-1 flex-col">
       <div class="flex min-h-0 flex-1">
         <div
@@ -2002,6 +2290,7 @@ onUnmounted(() => {
             :aroll-media="arollMedia"
             :selected-clip="selectedClip"
             :is-generating-broll="isGeneratingBroll"
+            :has-audio-clips="hasAudioClips"
             :text-clips="textClips"
             :selected-text-clip="selectedTextClip"
             @update:activeTab="activeTab = $event"
@@ -2021,6 +2310,7 @@ onUnmounted(() => {
             @add-text="handleAddText"
             @select-text="selectTextClip"
             @apply-transition="handleApplyTransition"
+            @open-auto-subtitle="openAutoSubtitle"
           />
         </div>
 
@@ -2184,23 +2474,48 @@ onUnmounted(() => {
       :file="brollFile"
       :range-start="brollRangeStart"
       :range-end="brollRangeEnd"
-      :song-duration="Math.max(1, Number(arollMedia?.duration) || 60)"
+      :song-duration="Math.max(1, Number(generateWindowSpan.end) || Number(arollMedia?.duration) || 60)"
       :max-clips="brollMaxClips"
       :min-clip-duration="brollMinClipDuration"
       :max-clip-duration="brollMaxClipDuration"
+      :conflict="brollConflict"
+      :undo-token="brollUndoToken"
+      :is-undoing="isUndoingBroll"
+      :progress="brollProgress"
+      :stage="brollStage"
+      :has-audio-clips="hasAudioClips"
+      :window-count="generateAudioWindows.length"
+      :used-audio-duration="generateWindowSpan.totalDuration"
+      :range-truncated="brollRangeTruncated"
+      :transcription-cached="Boolean(audioAnalysis?.cached)"
+      :estimate-seconds="Number(audioAnalysis?.estimated_seconds) || 0"
+      :estimate-source="audioAnalysis?.estimate_source || 'config'"
       @close="closeBrollModal"
-      @submit="submitAutoBroll"
+      @submit="submitAutoBroll()"
       @generate-next="handleGenerateNextRange"
+      @resolve-conflict="resolveBrollConflict"
+      @cancel-conflict="cancelBrollConflict"
+      @cancel="cancelBrollGeneration"
+      @undo="handleUndoBroll"
+      @move-to-v1="handleMoveAutoBrollToV1"
       @update:aspectRatio="brollAspectRatio = $event"
       @update:duration="brollDuration = $event"
       @update:contextHint="brollContextHint = $event"
-      @update:rangeStart="brollRangeStart = $event"
-      @update:rangeEnd="brollRangeEnd = $event"
+      @update:rangeStart="brollRangeStart = $event; brollRangeTruncated = false"
+      @update:rangeEnd="brollRangeEnd = $event; brollRangeTruncated = false"
       @update:maxClips="brollMaxClips = $event"
       @update:minClipDuration="brollMinClipDuration = $event"
       @update:maxClipDuration="brollMaxClipDuration = $event"
       @file-selected="brollFile = $event"
       @clear-file="brollFile = null"
+    />
+
+    <AutoSubtitleDialog
+      :open="isAutoSubtitleOpen"
+      :project-id="projectId"
+      :song-duration="Math.max(1, Number(arollMedia?.duration) || 0)"
+      @close="closeAutoSubtitle"
+      @apply="handleApplySubtitles"
     />
 
     <ExportDialog

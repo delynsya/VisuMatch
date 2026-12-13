@@ -5,12 +5,20 @@ import { dynamicExternalSearchProvider } from '../integrations/externalSearchPro
 import { AppError } from '../utils/errors.js';
 import { patchTimelineSchema, regenerateTimelineSchema, localAssetTimelineSchema } from '../schemas/index.js';
 import { decrypt } from '../utils/crypto.js';
+import { config } from '../config/env.js';
 import {
   buildBroadenedQueries,
   getRelevanceMetrics,
   isRelevantBrollResult,
   rankBrollResults,
 } from '../services/brollRelevance.js';
+import { getDisambiguation } from '../services/queryDisambiguation.js';
+import {
+  buildAutoUsage,
+  clipIdentityKey,
+  incrementUsage,
+  pickLeastUsedCandidate,
+} from '../services/brollSelection.js';
 import type { BRollSearchResult } from '../integrations/pexelsClient.js';
 import {
   ensureLocalBrollClip,
@@ -171,6 +179,7 @@ export async function regenerateTimelineHandler(request: FastifyRequest, reply: 
           source_url: directPreviewUrl.slice(0, 1000),
           provider,
           search_query: directQuery,
+          origin: 'auto',
           external_id: parseResult.data.external_id
             ? String(parseResult.data.external_id).slice(0, 255)
             : null,
@@ -232,14 +241,39 @@ export async function regenerateTimelineHandler(request: FastifyRequest, reply: 
   // when the result still matches the ORIGINAL keyword, so fallback phrases
   // cannot replace an empty search with unrelated clips.
   const queries = [searchQuery, ...buildBroadenedQueries(searchQuery)].slice(0, 5);
+  const { negatives } = getDisambiguation(searchQuery);
   let chosen: BRollSearchResult | null = null;
   let usedQuery = searchQuery;
   let usedScore = 0;
 
+  // "Ganti B-Roll" is part of the auto-generated flow: do not introduce a clip
+  // that already appears maxReuse times elsewhere on the SAME track (auto clips
+  // now live on V1). Manual clips (without an origin=auto marker) are ignored
+  // by buildAutoUsage.
+  const maxReuse = Math.max(1, Math.floor(Number(config.brollAutoMaxReuse) || 2));
+  const existingAutoClips = await prisma.timeline_EDL.findMany({
+    where: {
+      project_id: edlItem.project.project_id,
+      track_layer: edlItem.track_layer || 'V1',
+      b_roll_id: { not: null },
+      edl_id: { not: edlItemId },
+    },
+    include: { b_roll: true },
+  });
+  const usage = buildAutoUsage(
+    existingAutoClips.map((row) => ({
+      provider: row.b_roll?.provider,
+      external_id: row.b_roll?.external_id,
+      source_url: row.b_roll?.source_url,
+      origin: row.b_roll?.origin,
+      mood: row.b_roll?.mood,
+    })),
+  );
+
   for (const query of queries) {
     let results: BRollSearchResult[] = [];
     try {
-      results = await dynamicExternalSearchProvider.search(query, 1, 6, 'landscape');
+      results = await dynamicExternalSearchProvider.search(query, 1, 12, 'landscape');
     } catch (err) {
       if (query === searchQuery) {
         throw new AppError(500, 'PROVIDER_ERROR', 'Failed to search video provider');
@@ -248,19 +282,33 @@ export async function regenerateTimelineHandler(request: FastifyRequest, reply: 
     }
 
     const relevant = (results || []).filter((result) =>
-      isRelevantBrollResult(searchQuery, result),
+      isRelevantBrollResult(searchQuery, result, { negatives }),
     );
     if (relevant.length === 0) continue;
 
-    const best = rankBrollResults(searchQuery, relevant)[0];
+    const ranked = rankBrollResults(searchQuery, relevant);
+    const candidates = ranked
+      .map((entry) => ({
+        item: entry.result,
+        score: entry.score,
+        key: clipIdentityKey({
+          provider: entry.result.provider,
+          externalId: entry.result.id,
+          url: entry.result.preview_url,
+        }),
+      }))
+      .filter((entry) => Boolean(entry.key));
+
+    const best = pickLeastUsedCandidate(candidates, usage, maxReuse);
     if (!best) continue;
 
-    chosen = best.result;
+    chosen = best.item;
     usedQuery = query;
     usedScore = getRelevanceMetrics(
       searchQuery,
-      best.result.tags?.length ? best.result.tags : [best.result.title],
+      best.item.tags?.length ? best.item.tags : [best.item.title],
     ).coverage;
+    incrementUsage(usage, best.key);
     break;
   }
 
@@ -277,6 +325,7 @@ export async function regenerateTimelineHandler(request: FastifyRequest, reply: 
       source_url: chosen.preview_url.slice(0, 1000),
       provider: chosen.provider || 'pexels',
       search_query: usedQuery.slice(0, 100),
+      origin: 'auto',
       external_id: chosen.id ? String(chosen.id).slice(0, 255) : null,
       tags:
         Array.isArray(chosen.tags) && chosen.tags.length > 0

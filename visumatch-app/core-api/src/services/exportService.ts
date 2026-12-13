@@ -609,7 +609,7 @@ async function buildExportPlan(
     });
   });
   for (const clip of allClips) {
-    const id = String(clip.track_layer || 'V2');
+    const id = String(clip.track_layer || 'V1');
     if (!trackMeta.has(id)) {
       trackMeta.set(id, { id, order: trackMeta.size + 1, hidden: false });
     }
@@ -623,7 +623,7 @@ async function buildExportPlan(
 
   const clipsByTrack = new Map<string, typeof allClips>();
   for (const clip of allClips) {
-    const id = String(clip.track_layer || 'V2');
+    const id = String(clip.track_layer || 'V1');
     const list = clipsByTrack.get(id) || [];
     list.push(clip);
     clipsByTrack.set(id, list);
@@ -634,7 +634,7 @@ async function buildExportPlan(
       if (list[index].start < list[index - 1].end - 0.01) {
         throw new ExportUserError(
           'TIMELINE_OVERLAP',
-          `Ada klip yang saling tumpang tindih di track ${list[index].track_layer || 'V2'}. Rapikan posisi klip terlebih dahulu.`,
+          `Ada klip yang saling tumpang tindih di track ${list[index].track_layer || 'V1'}. Rapikan posisi klip terlebih dahulu.`,
         );
       }
     }

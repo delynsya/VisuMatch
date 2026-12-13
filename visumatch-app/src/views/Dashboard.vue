@@ -65,36 +65,14 @@ const handleGlobalKeyDown = (e) => {
   }
 }
 
-// Handler Cari B-Roll
-const handleSearch = async () => {
+// Handler Cari B-Roll: buka halaman hasil pencarian terpisah (/search).
+const handleSearch = () => {
   const q = searchInput.value.trim()
   if (!q || q.length < 2) {
     showToast('Masukkan minimal 2 karakter untuk mencari B-Roll', 'info')
     return
   }
-
-  isSearching.value = true
-  searchResults.value = []
-  searchWarnings.value = []
-  searchMessage.value = ''
-
-  try {
-    const res = await api.searchBroll({
-      q,
-      source: searchSource.value,
-      per_page: 12,
-    })
-    searchResults.value = res.results || []
-    searchWarnings.value = res.warnings || []
-    searchMessage.value = res.message || ''
-    if (searchResults.value.length === 0) {
-      showToast(searchMessage.value || `Tidak ada klip untuk "${q}".`, 'info')
-    }
-  } catch (err) {
-    // Handled in apiRequest
-  } finally {
-    isSearching.value = false
-  }
+  router.push({ name: 'search', query: { q, source: searchSource.value } })
 }
 
 // Buka Modal Buat Proyek
@@ -152,7 +130,7 @@ const handleExecuteAddToProject = async () => {
       source: item.source || (item.asset_id ? 'internal' : 'external'),
       start_pos: parseFloat(targetStartPos.value) || 0,
       end_pos: parseFloat(targetEndPos.value) || undefined,
-      track_layer: 'V2',
+      track_layer: 'V1',
     }
 
     if (payload.source === 'external') {

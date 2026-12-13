@@ -94,6 +94,7 @@ import {
 } from '../controllers/billingController.js';
 import { authenticate, authorizeRole, checkProjectOwnership } from '../middlewares/auth.js';
 import { registerAiBrollRoutes } from './aiBrollRoutes.js';
+import { registerSubtitleRoutes } from './subtitleRoutes.js';
 
 export async function appRoutes(app: FastifyInstance) {
   // Auth Routes
@@ -730,6 +731,9 @@ export async function appRoutes(app: FastifyInstance) {
 
   // Multimodal Audio-Context B-Roll Matcher (Creator Only)
   registerAiBrollRoutes(app);
+
+  // Auto subtitle (Whisper + optional Gemini cleanup) (Creator Only)
+  registerSubtitleRoutes(app);
 }
 
 

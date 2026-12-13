@@ -43,6 +43,16 @@ function positiveInt(raw: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function ratio(raw: string | undefined, fallback: number): number {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : fallback;
+}
+
+function positiveNumber(raw: string | undefined, fallback: number): number {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 export const config = {
   port: parseInt(process.env.PORT || '3000', 10),
   host: process.env.HOST || '0.0.0.0',
@@ -110,6 +120,59 @@ export const config = {
     .filter(Boolean),
   brollWikimediaEnabled: process.env.BROLL_WIKIMEDIA_ENABLED !== 'false',
   brollInternetArchiveEnabled: process.env.BROLL_INTERNET_ARCHIVE_ENABLED !== 'false',
+  // Auto-generated B-roll may reuse the same clip at most this many times.
+  // Manual clips added by the user are never limited or counted.
+  brollAutoMaxReuse: positiveInt(process.env.BROLL_AUTO_MAX_REUSE, 2),
+
+  // Auto-generate only: allow Wikimedia/Internet Archive as sources. Turning
+  // this off affects auto-generate ONLY; manual search and /search keep using
+  // these sources. Default true.
+  brollAutoUseOpenSources: process.env.BROLL_AUTO_USE_OPEN_SOURCES !== 'false',
+  // Auto-generate only: smaller per-clip size cap (pre-filtered from metadata)
+  // because downloads are slow. Manual add/search keep BROLL_MAX_DOWNLOAD_MB.
+  brollAutoMaxDownloadBytes:
+    positiveInt(process.env.BROLL_AUTO_MAX_DOWNLOAD_MB, 30) * 1024 * 1024,
+  // Auto-generate only: per-download and total download time budget.
+  brollAutoDownloadTimeoutMs: positiveInt(process.env.BROLL_AUTO_DOWNLOAD_TIMEOUT_MS, 60000),
+  brollAutoTotalDownloadTimeoutMs: positiveInt(
+    process.env.BROLL_AUTO_TOTAL_DOWNLOAD_TIMEOUT_MS,
+    180000,
+  ),
+  // Auto-generate only: cap the number of heavy (open-source) downloads.
+  brollAutoMaxHeavyDownloads: positiveInt(process.env.BROLL_AUTO_MAX_HEAVY_DOWNLOADS, 4),
+
+  // Auto subtitle (Whisper transcript + optional Gemini cleanup)
+  subtitleMaxChars: positiveInt(process.env.SUBTITLE_MAX_CHARS, 42),
+  subtitleMaxLines: positiveInt(process.env.SUBTITLE_MAX_LINES, 2),
+  subtitleMinCueSec: positiveInt(process.env.SUBTITLE_MIN_CUE_SEC, 1),
+  subtitleMaxCueSec: positiveInt(process.env.SUBTITLE_MAX_CUE_SEC, 7),
+  subtitleInstrumentalGapSec: positiveInt(process.env.SUBTITLE_INSTRUMENTAL_GAP_SEC, 3),
+  subtitleInstrumentalText: process.env.SUBTITLE_INSTRUMENTAL_TEXT || '♪ Instrumen ♪',
+  subtitleMusicText: process.env.SUBTITLE_MUSIC_TEXT || '♪ Musik ♪',
+  // Reject very long audio before running (costly) transcription.
+  subtitleMaxAudioDurationSec: positiveInt(process.env.SUBTITLE_MAX_AUDIO_DURATION_SEC, 1800),
+  // Upper bound on subtitle lines to keep the timeline sane.
+  subtitleMaxLinesTotal: positiveInt(process.env.SUBTITLE_MAX_LINES_TOTAL, 500),
+  // Reject a Gemini cleanup that rewrites too many words (0..1 of tokens) and
+  // fall back to the raw Whisper transcript instead.
+  subtitleMaxTokenChangeRatio: ratio(process.env.SUBTITLE_MAX_TOKEN_CHANGE_RATIO, 0.35),
+  // Verbose subtitle diagnostics (raw vs refined text, confidence). No secrets.
+  subtitleDebug: process.env.SUBTITLE_DEBUG === 'true',
+
+  // Transcription timeout scales with audio length instead of a fixed 5 min.
+  // timeout = max(minMs, audioDurationSec * 1000 * factor).
+  brollTranscribeTimeoutMinMs: positiveInt(process.env.BROLL_TRANSCRIBE_TIMEOUT_MS, 180000),
+  brollTranscribeTimeoutFactor: positiveInt(process.env.BROLL_TRANSCRIBE_TIMEOUT_FACTOR, 8),
+  // Max auto-generate jobs running at once (each may transcribe + download).
+  brollMaxConcurrentJobs: positiveInt(process.env.BROLL_MAX_CONCURRENT_JOBS, 2),
+  // How long a successful transcription result is reused (per audio/language/model).
+  transcribeCacheTtlMs: positiveInt(process.env.TRANSCRIBE_CACHE_TTL_SEC, 86400) * 1000,
+  // Rough transcription time estimate: seconds of processing per second of the
+  // full source file. Default 0.8 (a medium model took ~0.8x audio duration on
+  // the reference machine). Calibrated at runtime from the last real job.
+  transcribeEstimateFactor: positiveNumber(process.env.TRANSCRIBE_ESTIMATE_FACTOR, 0.8),
+  // Safety cap on audio windows accepted from the timeline editor.
+  audioWindowsMaxCount: positiveInt(process.env.AUDIO_WINDOWS_MAX_COUNT, 50),
   // Dedicated secret for short-lived B-Roll stream tokens. Never reuse
   // JWT_SECRET or ENCRYPTION_KEY. When empty, an ephemeral per-process secret
   // is generated (tokens stop working after a restart).

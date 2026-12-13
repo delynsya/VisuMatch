@@ -268,10 +268,56 @@ export const api = {
     }),
 
   // Multimodal Audio-Context B-Roll Matcher
-  generateAutoBroll: (projectId, formData) =>
+  generateAutoBroll: (projectId, formData, options = {}) =>
     apiRequest(`/projects/${projectId}/auto-broll`, {
       method: 'POST',
       body: formData,
+      ...options,
+    }),
+  getAutoBrollJob: (projectId, jobId) =>
+    apiRequest(`/projects/${projectId}/auto-broll/${jobId}`, { method: 'GET', silent: true }),
+  getAudioAnalysisStatus: (projectId, mediaId) => {
+    const query = mediaId != null ? `?mediaId=${encodeURIComponent(mediaId)}` : ''
+    return apiRequest(`/projects/${projectId}/audio-analysis/status${query}`, {
+      method: 'GET',
+      silent: true,
+    })
+  },
+  cancelAutoBrollJob: (projectId, jobId) =>
+    apiRequest(`/projects/${projectId}/auto-broll/${jobId}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+      silent: true,
+    }),
+  undoAutoBroll: (projectId, token) =>
+    apiRequest(`/projects/${projectId}/auto-broll/undo`, {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
+  moveAutoBrollToV1: (projectId) =>
+    apiRequest(`/projects/${projectId}/auto-broll/move-to-v1`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  undoMoveAutoBrollToV1: (projectId, token) =>
+    apiRequest(`/projects/${projectId}/auto-broll/move-to-v1/undo`, {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
+
+  // Auto subtitle (Whisper + optional Gemini cleanup)
+  startAutoSubtitle: (projectId, payload) =>
+    apiRequest(`/projects/${projectId}/auto-subtitle`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+  getAutoSubtitleJob: (projectId, jobId) =>
+    apiRequest(`/projects/${projectId}/auto-subtitle/${jobId}`, { method: 'GET', silent: true }),
+  cancelAutoSubtitleJob: (projectId, jobId) =>
+    apiRequest(`/projects/${projectId}/auto-subtitle/${jobId}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+      silent: true,
     }),
 
   // Pipeline Status & Manual stages
@@ -309,7 +355,11 @@ export const api = {
     if (params.page) query.set('page', params.page)
     if (params.per_page) query.set('per_page', params.per_page)
     if (params.orientation) query.set('orientation', params.orientation)
-    return apiRequest(`/search/broll?${query.toString()}`, { method: 'GET' })
+    return apiRequest(`/search/broll?${query.toString()}`, {
+      method: 'GET',
+      signal: params.signal,
+      silent: params.silent,
+    })
   },
   getBrollSuggestions: (q) =>
     apiRequest(`/search/broll/suggestions?q=${encodeURIComponent(q)}`, {

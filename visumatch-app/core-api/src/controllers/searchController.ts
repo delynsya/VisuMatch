@@ -67,7 +67,9 @@ export async function addTimelineFromSearchHandler(request: FastifyRequest, repl
   }
 
   const data = parseResult.data;
-  const trackLayer = data.track_layer || 'V2';
+  // Manual add defaults to V1 (the user's base video track). V2+ is only used
+  // when the client explicitly passes the track the user added/selected.
+  const trackLayer = data.track_layer || 'V1';
   const startPos = data.start_pos;
   let endPos = data.end_pos;
 

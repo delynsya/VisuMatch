@@ -3,7 +3,7 @@
 Core API VisuMatch adalah service backend utama untuk manajemen proyek, autentikasi, upload A-Roll, orkestrasi pipeline pencocokan AI B-Roll, pencarian b-roll manual (eksternal via Pexels & Pixabay, serta internal asset), timeline editor, dan ekspor timeline (XML/EDL).
 
 ## Tech Stack
-- **Node.js 20+** & **TypeScript**
+- **Node.js 24** (dikembangkan & diuji di **v24.22.0**; minimum yang didukung **20**) & **TypeScript**
 - **Fastify** (Web framework berperforma tinggi)
 - **Prisma ORM** + **MySQL 8**
 - **Zod** untuk validasi schema
@@ -191,6 +191,136 @@ Perilaku:
 - `POST /projects/:id/timeline/from-search`
   - Memasukkan hasil pencarian (external/internal) ke Timeline EDL
   - Validasi tumpang tindih (overlap conflict 409) dan batas durasi A-Roll (422)
+
+### B-Roll Legal Sources: Unduhan & SSRF Pinning
+
+Sumber berlisensi terbuka (Wikimedia Commons, Internet Archive) diunduh ke
+`storage/broll/` dan diverifikasi ulang lisensinya saat ditambahkan (otomatis
+maupun manual). Batas yang berlaku:
+
+- `BROLL_MAX_DOWNLOAD_MB` (default 100) — klip yang ukuran deklarasinya sudah
+  melebihi batas disaring **sebelum** diunduh.
+- `BROLL_MAX_DURATION_SEC` (default 300) — durasi deklarasi di atas batas juga
+  disaring sebelum unduh.
+- `BROLL_DOWNLOAD_TIMEOUT_MS` (default 120000) — batas waktu per unduhan.
+- `BROLL_DOWNLOAD_ALLOWED_HOSTS` — allowlist host (`upload.wikimedia.org`,
+  `archive.org` dan subdomainnya).
+- `BROLL_USER_AGENT` — wajib deskriptif (nama aplikasi + kontak).
+
+Jika sebuah kandidat gagal diunduh, matcher mencoba **kandidat peringkat
+berikutnya** untuk segmen yang sama (tetap patuh batas pemakaian ulang 2x dan
+aturan relevansi), lalu menampilkan satu ringkasan kegagalan, mis.
+`7 klip dilewati: terlalu besar (4), waktu habis (2), ditolak sumber (1).`
+
+#### Perilaku `lookup` Node (penting untuk upgrade Node)
+
+Unduhan memakai `https.request` dengan DNS **pinned** (hasil `resolvePinnedAddress`
+yang menolak alamat privat/loopback/link-local) untuk mencegah DNS rebinding.
+Sejak **Node 20+**, Node memanggil `lookup(hostname, options, callback)` dengan
+`options.all === true` dan mengharapkan callback berbentuk
+`callback(null, [{ address, family }])`. Bentuk lama `callback(null, address,
+family)` hanya dipakai saat `options.all` falsy. Mengembalikan bentuk lama saat
+`all: true` membuat Node melempar `Invalid IP address: undefined` (gejala: semua
+unduhan Wikimedia/IA gagal instan). Implementasi ada di
+`src/integrations/broll/urlGuard.ts` (`createPinnedLookup`), dengan unit test dan
+tes integrasi `https.request` nyata (sertifikat uji di `tests/fixtures/tls/`).
+Verifikasi TLS tidak pernah dimatikan: SNI/servername tetap memakai hostname asli
+dan `rejectUnauthorized` tetap default (`true`).
+
+### Async Auto-Generate B-Roll + Transcription Timeout
+
+`POST /projects/:id/auto-broll` is now an **asynchronous job** (like auto
+subtitle): it returns `202 { job_id }` immediately, and the client polls
+`GET /projects/:id/auto-broll/:jobId` for stage/progress (analyzing,
+transcribing, selecting/preparing clip n/m, writing timeline). Progress reflects
+the real Whisper transcription (per completed audio chunk) with an ETA. A job
+can be cancelled with `POST /projects/:id/auto-broll/:jobId/cancel`; jobs are
+scoped to the owning project + user (others get 404).
+
+Transcription runs as an ai-service job (`/v1/transcribe/jobs`) so a long song
+no longer blocks one request. Key points:
+
+- **Timeout scales with audio length**, not a fixed 5 minutes:
+  `timeout = max(BROLL_TRANSCRIBE_TIMEOUT_MS, durationSec * 1000 *
+  BROLL_TRANSCRIBE_TIMEOUT_FACTOR)` (defaults 180000 / 8 → a 200s song gets
+  ~1,600,000 ms). The same rule applies to auto subtitle (shared path).
+- **Cancellation/timeout cancels the ai-service job**, so Whisper stops instead
+  of running to completion with no result.
+- **Transcription cache** keyed by `media_id | language | whisper_model |
+  content-hash` (24h, `TRANSCRIBE_CACHE_TTL_SEC`). Re-generating or adding
+  subtitles for the same audio (same model/language) reuses the result; changing
+  the file or the model invalidates it.
+- Concurrency is bounded by `BROLL_MAX_CONCURRENT_JOBS` (core-api) and
+  `MAX_CONCURRENT_TRANSCRIBE` (ai-service). Slots are always released on
+  success/failure/cancel/timeout, and no half-made timeline clips are written
+  (the timeline is written atomically at the end).
+
+Open-source sources & download budgets (auto-generate only):
+
+- `BROLL_AUTO_USE_OPEN_SOURCES` (default `true`): when `false`, Wikimedia/
+  Internet Archive are **not** used by auto-generate. Manual search and
+  `/search` are unaffected.
+- `BROLL_AUTO_MAX_DOWNLOAD_MB` (default `30`): smaller per-clip size cap for
+  auto-generate, pre-filtered from provider metadata **before** any download.
+- `BROLL_AUTO_DOWNLOAD_TIMEOUT_MS` / `BROLL_AUTO_TOTAL_DOWNLOAD_TIMEOUT_MS`:
+  per-download and total download time budget. On timeout/failure the matcher
+  falls back to the next ranked candidate (still respecting the 2x reuse cap and
+  relevance rules).
+- `BROLL_AUTO_MAX_HEAVY_DOWNLOADS` (default `4`): max heavy open-source
+  downloads per generate.
+- Failures are collapsed into one generic summary (e.g. `7 klip dilewati:
+  terlalu besar (4), waktu habis (2), ditolak sumber (1).`) that never includes
+  URLs, hostnames, or storage paths.
+
+> Benchmark on this machine (CPU, `WHISPER_MODEL=base`): `compute_type=default`
+> ~3.2 s for 60 s / ~5.4 s for 200 s audio; `int8` ~2.0 s / ~3.5 s. Word
+> overlap default-vs-int8 ≈ 0.85 (60 s) / 0.75 (200 s). If `WHISPER_DEVICE=auto`
+> picks a CUDA device whose cuBLAS DLLs are missing, transcription can hang;
+> `WHISPER_DEVICE=cpu` is the safe choice on such machines (not changed by
+> default).
+
+### Auto Subtitle (Whisper + Gemini cleanup)
+
+Subtitle yang BENAR-BENAR sesuai audio. Whisper adalah satu-satunya sumber teks
+dan waktu; Gemini hanya merapikan (pecah baris, tanda baca/kapitalisasi, atau
+terjemahan bila dipilih) dan **tidak boleh menambah/mengingat lirik**.
+
+Alur:
+1. `POST /projects/:id/auto-subtitle` (Creator, pemilik proyek) → `202 { job_id }`.
+   Body opsional: `{ audioLanguage: 'auto'|'id'|'en'|..., subtitleLanguage: 'id'|... }`.
+2. Worker: transkripsi Whisper → bersihkan halusinasi/pengulangan → pecah baris
+   (≤ `SUBTITLE_MAX_CHARS`, durasi `SUBTITLE_MIN_CUE_SEC`..`SUBTITLE_MAX_CUE_SEC`)
+   → (opsional) Gemini merapikan/terjemah → validasi → selesai.
+3. `GET /projects/:id/auto-subtitle/:jobId` → status + progres + hasil. Job
+   hanya bisa dibaca oleh **project dan user yang sama** (selain itu 404).
+4. `POST /projects/:id/auto-subtitle/:jobId/cancel` → batalkan.
+
+Aturan:
+- `MOCK_MODE=true` (atau `MOCK_AI=true`) → ditolak `422` dengan pesan
+  "Transkripsi palsu aktif (MOCK_MODE), matikan untuk subtitle sungguhan".
+- Jeda tanpa vokal > `SUBTITLE_INSTRUMENTAL_GAP_SEC` (default 3 dtk) →
+  "♪ Instrumen ♪". Bila seluruh lagu instrumen → satu baris selama lagu.
+  Confidence rendah → "♪ Musik ♪" (tidak menebak lirik).
+- Validasi Gemini toleran: perbaikan ejaan/kapitalisasi/tanda baca diterima;
+  kata yang benar-benar baru → hasil dibuang, fallback ke Whisper. Respons
+  Gemini yang diblokir/terpotong (finish reason selain normal) → fallback.
+  Mode terjemahan: jumlah & waktu baris harus sama dengan sumber.
+- Hasil jadi klip teks pada track teks (bisa digeser/dipotong/diganti gaya,
+  ikut preview) dan tersimpan permanen di editor-state; ekspor merendernya
+  lewat jalur ASS yang sudah ada.
+- Label sumber: "Transkripsi: Whisper, perapian: Gemini" atau
+  "Transkripsi: Whisper, tanpa Gemini (mode cadangan)" + alasan.
+
+Konfigurasi (non-rahasia): `SUBTITLE_MAX_CHARS`, `SUBTITLE_MAX_LINES`,
+`SUBTITLE_MIN_CUE_SEC`, `SUBTITLE_MAX_CUE_SEC`, `SUBTITLE_INSTRUMENTAL_GAP_SEC`,
+`SUBTITLE_INSTRUMENTAL_TEXT`, `SUBTITLE_MUSIC_TEXT`,
+`SUBTITLE_MAX_AUDIO_DURATION_SEC`, `SUBTITLE_MAX_LINES_TOTAL`.
+
+Catatan `WHISPER_MODEL` (di ai-service): default tetap `base`. Opsi
+`small`/`medium` lebih akurat untuk lagu tetapi lebih lambat dan lebih boros
+RAM (lihat `ai-service/.env.example`). Transkripsi dibatasi oleh
+`MAX_CONCURRENT_TRANSCRIBE` di ai-service; core-api juga membatasi job subtitle
+bersamaan.
 
 ### Timeline Editing
 - `GET /projects/:id/timeline` - Ambil semua klip EDL proyek

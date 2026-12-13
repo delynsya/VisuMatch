@@ -17,6 +17,12 @@ class HealthResponse(BaseModel):
     status: str = "ok"
     whisper_model_loaded: bool
     mock_mode: bool
+    whisper_model: str = "base"
+    whisper_device: Optional[str] = None
+    whisper_compute_type: Optional[str] = None
+    whisper_word_timestamps: Optional[bool] = None
+    device_note: Optional[str] = None
+    model_error: Optional[str] = None
 
 
 # Transcribe Schemas
@@ -25,16 +31,47 @@ class TranscribeRequest(BaseModel):
     language: Optional[str] = Field(default="id", description="Language code e.g. 'id' or 'en'")
 
 
+class TranscribeWord(BaseModel):
+    start: float
+    end: float
+    word: str
+    probability: Optional[float] = None
+
+
 class TranscribeSegment(BaseModel):
     start: float
     end: float
     text: str
+    # Confidence diagnostics (optional so older callers stay compatible).
+    avg_logprob: Optional[float] = None
+    no_speech_prob: Optional[float] = None
+    compression_ratio: Optional[float] = None
+    low_confidence: bool = False
+    # Per-word timestamps (word_timestamps=True) so lines can be aligned to the
+    # first/last spoken word instead of a proportional character split.
+    words: List[TranscribeWord] = Field(default_factory=list)
 
 
 class TranscribeResponse(BaseModel):
     duration: float
     language: str
+    language_probability: Optional[float] = None
     segments: List[TranscribeSegment]
+
+
+# Transcribe job schemas (async progress)
+class TranscribeJobStartResponse(BaseModel):
+    job_id: str
+
+
+class TranscribeJobStatus(BaseModel):
+    job_id: str
+    status: Literal["queued", "running", "cancelling", "done", "failed", "cancelled"]
+    stage: str
+    progress: int
+    eta_seconds: Optional[float] = None
+    error: Optional[str] = None
+    result: Optional[TranscribeResponse] = None
 
 
 # Keyword Extraction Schemas
@@ -131,3 +168,32 @@ class AudioContextResponse(BaseModel):
     overall_mood: str
     bpm_estimate: int
     segments: List[AudioContextSegment]
+
+
+# Auto-subtitle refine (Gemini only cleans up Whisper output)
+class SubtitleSourceLine(BaseModel):
+    start: float
+    end: float
+    text: str
+
+
+class SubtitleRefineRequest(BaseModel):
+    segments: List[SubtitleSourceLine]
+    audio_language: str = Field(default="id")
+    subtitle_language: Optional[str] = Field(default=None)
+    max_chars: int = Field(default=42, ge=16, le=80)
+    max_lines: int = Field(default=2, ge=1, le=3)
+
+
+class SubtitleLine(BaseModel):
+    start: float
+    end: float
+    text: str
+    type: Literal["lyric", "instrument"] = "lyric"
+
+
+class SubtitleRefineResponse(BaseModel):
+    source: Literal["llm", "fallback"]
+    translated: bool = False
+    fallback_reason: Optional[str] = None
+    lines: List[SubtitleLine]

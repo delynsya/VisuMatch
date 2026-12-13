@@ -7,7 +7,6 @@ import { parseFile } from 'music-metadata';
 import { prisma } from '../utils/prisma.js';
 import { config } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
-import { pipelineService } from '../services/pipelineService.js';
 
 export async function uploadARollHandler(request: FastifyRequest, reply: FastifyReply) {
   const { id } = request.params as { id: string };
@@ -55,13 +54,20 @@ export async function uploadARollHandler(request: FastifyRequest, reply: Fastify
     },
   });
 
-  // Automatically enqueue pipeline fire-and-forget in deadline mode
-  setImmediate(() => {
-    pipelineService.runPipeline(projectId);
-  });
+  // Uploading a file only stores it. Transcription, Gemini and B-Roll search are
+  // NEVER triggered here; they run only when the user presses Generate after
+  // editing the song. Reset any stale pipeline status so an old failure banner
+  // does not stick around for the new upload.
+  await prisma.pipelineStatus
+    .upsert({
+      where: { project_id: projectId },
+      update: { stage: 'idle', status: 'idle', error_message: null },
+      create: { project_id: projectId, stage: 'idle', status: 'idle', error_message: null },
+    })
+    .catch(() => undefined);
 
   return reply.status(201).send({
-    message: 'A-Roll uploaded and pipeline started',
+    message: 'A-Roll uploaded. Edit the song, then press Generate B-Roll.',
     media,
   });
 }

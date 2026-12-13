@@ -6,10 +6,16 @@ import { debugLog } from '../utils/debugLog.js';
 export interface TranscribeResponse {
   duration: number;
   language: string;
+  language_probability?: number | null;
   segments: {
     start: number;
     end: number;
     text: string;
+    avg_logprob?: number | null;
+    no_speech_prob?: number | null;
+    compression_ratio?: number | null;
+    low_confidence?: boolean;
+    words?: { start: number; end: number; word: string; probability?: number | null }[];
   }[];
 }
 
@@ -75,8 +81,24 @@ export interface AudioContextResponse {
   segments: AudioContextSegment[];
 }
 
+export interface SubtitleRefineRequest {
+  segments: { start: number; end: number; text: string }[];
+  audio_language: string;
+  subtitle_language?: string | null;
+  max_chars: number;
+  max_lines: number;
+}
+
+export interface SubtitleRefineResponse {
+  source: 'llm' | 'fallback';
+  translated: boolean;
+  fallback_reason?: string | null;
+  lines: { start: number; end: number; text: string; type: 'lyric' | 'instrument' }[];
+}
+
 export class AIClient {
   private client: AxiosInstance;
+  private cachedWhisperInfo: { model: string; computeType: string; wordTimestamps: boolean } | null = null;
 
   constructor() {
     this.client = axios.create({
@@ -133,6 +155,83 @@ export class AIClient {
       );
       return res.data;
     });
+  }
+
+  /**
+   * Start an ai-service transcription job (progress + cancellation). Returns
+   * the job id; poll `getTranscribeJob` for status.
+   */
+  async startTranscribeJob(filePath: string, language: string): Promise<string> {
+    const res = await this.client.post<{ job_id: string }>(
+      '/v1/transcribe/jobs',
+      { file_path: filePath, language },
+      { timeout: 15000 },
+    );
+    return res.data.job_id;
+  }
+
+  async getTranscribeJob(jobId: string): Promise<{
+    job_id: string;
+    status: 'queued' | 'running' | 'cancelling' | 'done' | 'failed' | 'cancelled';
+    stage: string;
+    progress: number;
+    eta_seconds?: number | null;
+    error?: string | null;
+    result?: TranscribeResponse | null;
+  }> {
+    const res = await this.client.get(`/v1/transcribe/jobs/${encodeURIComponent(jobId)}`, {
+      timeout: 15000,
+    });
+    return res.data;
+  }
+
+  async cancelTranscribeJob(jobId: string): Promise<void> {
+    try {
+      await this.client.post(
+        `/v1/transcribe/jobs/${encodeURIComponent(jobId)}/cancel`,
+        {},
+        { timeout: 10000 },
+      );
+    } catch {
+      // Best effort: the job may already be finished.
+    }
+  }
+
+  /**
+   * Whisper model name reported by ai-service, used in the transcription cache
+   * key so changing the model invalidates cached results. Cached per process.
+   */
+  async getWhisperModel(): Promise<string> {
+    return (await this.getWhisperInfo()).model;
+  }
+
+  /**
+   * Full transcription identity from ai-service (model + compute type + word
+   * timestamps) so the cache key invalidates whenever any of them changes and
+   * so the subtitle and B-roll paths share the exact same key components.
+   * Cached per process.
+   */
+  async getWhisperInfo(): Promise<{
+    model: string;
+    computeType: string;
+    wordTimestamps: boolean;
+  }> {
+    if (this.cachedWhisperInfo) return this.cachedWhisperInfo;
+    try {
+      const res = await this.client.get<{
+        whisper_model?: string;
+        whisper_compute_type?: string;
+        whisper_word_timestamps?: boolean;
+      }>('/health', { timeout: 5000 });
+      this.cachedWhisperInfo = {
+        model: String(res.data?.whisper_model || 'base'),
+        computeType: String(res.data?.whisper_compute_type || 'default'),
+        wordTimestamps: res.data?.whisper_word_timestamps !== false,
+      };
+    } catch {
+      this.cachedWhisperInfo = { model: 'unknown', computeType: 'unknown', wordTimestamps: true };
+    }
+    return this.cachedWhisperInfo;
   }
 
   async extractKeywords(
@@ -213,6 +312,28 @@ export class AIClient {
       );
       return res.data;
     });
+  }
+
+  /**
+   * Ask Gemini to clean up Whisper transcript into subtitle lines. Throws on
+   * failure so the caller can fall back to the deterministic splitter. A
+   * missing key is treated as "not available" by the caller.
+   */
+  async refineSubtitles(
+    payload: SubtitleRefineRequest,
+    llmApiKey?: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<SubtitleRefineResponse> {
+    const headers: Record<string, string> = {};
+    if (llmApiKey) {
+      headers['X-LLM-Api-Key'] = llmApiKey;
+    }
+    const res = await this.client.post<SubtitleRefineResponse>('/v1/subtitle/refine', payload, {
+      headers,
+      timeout: 60000,
+      signal: options.signal,
+    });
+    return res.data;
   }
 
   async normalizeQuery(query: string, language = 'id', llmApiKey?: string): Promise<NormalizeQueryResponse> {

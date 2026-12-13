@@ -1,4 +1,4 @@
-import dns from 'node:dns/promises';
+﻿import dns from 'node:dns/promises';
 import https from 'node:https';
 import net from 'node:net';
 import { config } from '../../config/env.js';
@@ -56,6 +56,8 @@ export interface GuardedRequestOptions {
   maxRedirects?: number;
   lookup?: DnsLookup;
   request?: GuardedRequest;
+  /** Per-request timeout in ms. Defaults to config.brollDownloadTimeoutMs. */
+  timeoutMs?: number;
 }
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -202,12 +204,44 @@ export async function assertSafeDownloadUrl(
   return url;
 }
 
-function pinnedLookup(pinned: DnsAddress) {
+/**
+ * Build a `lookup` implementation that always returns the already-validated,
+ * pinned address produced by `resolvePinnedAddress` (which rejects private,
+ * loopback and link-local answers before a socket is ever opened).
+ *
+ * Node >= 20 calls `lookup` with `options.all === true` and expects
+ * `callback(null, [{ address, family }])`; the legacy shape
+ * `callback(null, address, family)` is only used when `options.all` is falsy.
+ * Returning the wrong shape makes Node throw "Invalid IP address: undefined".
+ *
+ * TLS is intentionally left untouched: `hostname` (and therefore SNI and the
+ * certificate name check) stays the original host, and certificate
+ * verification is never disabled. Only DNS resolution is pinned.
+ */
+export function createPinnedLookup(pinned: DnsAddress) {
   return (
     _hostname: string,
-    _options: unknown,
-    callback: (err: NodeJS.ErrnoException | null, address: string, family: number) => void,
+    options: unknown,
+    callback: (
+      err: NodeJS.ErrnoException | null,
+      address?: string | DnsAddress[],
+      family?: number,
+    ) => void,
   ) => {
+    if (!pinned || !pinned.address) {
+      callback(new Error('Pinned address is missing'));
+      return;
+    }
+
+    const wantsAll =
+      Boolean(options) &&
+      typeof options === 'object' &&
+      Boolean((options as { all?: unknown }).all);
+
+    if (wantsAll) {
+      callback(null, [{ address: pinned.address, family: pinned.family }]);
+      return;
+    }
     callback(null, pinned.address, pinned.family);
   };
 }
@@ -223,7 +257,7 @@ async function defaultRequest(url: string, pinned: DnsAddress): Promise<GuardedR
         path: `${target.pathname}${target.search}`,
         method: 'GET',
         headers: { 'User-Agent': config.brollUserAgent, 'Accept-Encoding': 'identity' },
-        lookup: pinnedLookup(pinned) as any,
+        lookup: createPinnedLookup(pinned) as any,
         agent: false,
       },
       (res) => {
@@ -291,7 +325,11 @@ export async function guardedRequest(
   throw new UnsafeUrlError('TOO_MANY_REDIRECTS', 'Jumlah redirect melebihi batas.');
 }
 
-async function defaultOpenStream(url: string, pinned: DnsAddress): Promise<GuardedStream> {
+async function defaultOpenStream(
+  url: string,
+  pinned: DnsAddress,
+  timeoutMs: number = config.brollDownloadTimeoutMs,
+): Promise<GuardedStream> {
   const target = new URL(url);
   return new Promise<GuardedStream>((resolve, reject) => {
     const req = https.request(
@@ -302,7 +340,7 @@ async function defaultOpenStream(url: string, pinned: DnsAddress): Promise<Guard
         path: `${target.pathname}${target.search}`,
         method: 'GET',
         headers: { 'User-Agent': config.brollUserAgent, 'Accept-Encoding': 'identity' },
-        lookup: pinnedLookup(pinned) as any,
+        lookup: createPinnedLookup(pinned) as any,
         agent: false,
       },
       (res) => {
@@ -314,7 +352,7 @@ async function defaultOpenStream(url: string, pinned: DnsAddress): Promise<Guard
         });
       },
     );
-    req.setTimeout(config.brollDownloadTimeoutMs, () => {
+    req.setTimeout(timeoutMs, () => {
       req.destroy(new Error('Download request timed out'));
     });
     req.on('error', reject);
@@ -334,6 +372,8 @@ export async function guardedOpenStream(
   const allowedHosts = options.allowedHosts ?? config.brollDownloadAllowedHosts;
   const maxRedirects = options.maxRedirects ?? config.brollMaxRedirects;
   const lookup = options.lookup ?? defaultLookup;
+  const timeoutMs =
+    Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : config.brollDownloadTimeoutMs;
   const openStream = defaultOpenStream;
 
   let current = String(rawUrl || '').trim();
@@ -342,7 +382,7 @@ export async function guardedOpenStream(
     const url = validateDownloadUrl(current, allowedHosts);
     const pinned = await resolvePinnedAddress(url, lookup);
 
-    const response = await openStream(url.toString(), pinned);
+    const response = await openStream(url.toString(), pinned, timeoutMs);
     if (!REDIRECT_STATUSES.has(response.status)) {
       return response;
     }

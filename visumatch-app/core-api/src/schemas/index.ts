@@ -85,7 +85,7 @@ export const timelineFromSearchSchema = z.object({
   q: z.string().optional(),
   start_pos: z.number().min(0, 'Start position must be non-negative'),
   end_pos: z.number().positive().optional(),
-  track_layer: z.string().default('V2'),
+  track_layer: z.string().default('V1'),
 });
 
 export const renameUserClipSchema = z.object({
@@ -116,7 +116,7 @@ export const localAssetTimelineSchema = z.object({
   asset_id: z.number().int(),
   start_pos: z.number().min(0),
   end_pos: z.number().positive(),
-  track_layer: z.string().default('V2'),
+  track_layer: z.string().default('V1'),
 });
 
 export const createAssetSchema = z.object({

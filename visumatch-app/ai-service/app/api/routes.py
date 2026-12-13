@@ -22,18 +22,28 @@ from app.schemas.api_models import (
     QueryNormalizeResponse,
     SuggestAlternativeRequest,
     SuggestAlternativeResponse,
+    SubtitleRefineRequest,
+    SubtitleRefineResponse,
+    TranscribeJobStartResponse,
+    TranscribeJobStatus,
     TranscribeRequest,
     TranscribeResponse
 )
 from app.services.audio_context import build_fallback_plan
 from app.services.llm import GeminiLLMService
 from app.services.nlp import clean_and_tokenize, extract_fallback_keywords
-from app.services.stt import FasterWhisperSTTService
+from app.services.stt import (
+    stt_service,
+    start_transcription_job,
+    get_transcription_job,
+    cancel_transcription_job,
+)
 
 router = APIRouter(prefix="/v1", dependencies=[Depends(verify_internal_token)])
 logger = logging.getLogger("ai_service.api.routes")
 
-stt_service = FasterWhisperSTTService()
+# NOTE: `stt_service` is the single shared instance imported from
+# app.services.stt (the same object main.py loads the model into at startup).
 llm_service = GeminiLLMService()
 
 
@@ -51,7 +61,94 @@ def _resolve_safe_file_path(relative_path: str) -> Path:
 @router.post("/transcribe", response_model=TranscribeResponse)
 async def transcribe_endpoint(req: TranscribeRequest):
     file_path = _resolve_safe_file_path(req.file_path)
+    # Fail fast with a clear 503 instead of a NoneType error.
+    stt_service.ensure_ready()
     return await stt_service.transcribe(file_path, req.language)
+
+
+@router.post("/transcribe/jobs", response_model=TranscribeJobStartResponse)
+async def start_transcribe_job_endpoint(req: TranscribeRequest):
+    """Start a transcription job and return immediately with a job id.
+
+    Progress is reported per completed audio chunk and the job can be
+    cancelled, so a long song never blocks a single HTTP request.
+    """
+    file_path = _resolve_safe_file_path(req.file_path)
+    # Refuse to create a doomed job when the model is unavailable.
+    stt_service.ensure_ready()
+    job_id = start_transcription_job(file_path, req.language)
+    logger.info("transcribe job started: %s", job_id)
+    return TranscribeJobStartResponse(job_id=job_id)
+
+
+@router.get("/transcribe/jobs/{job_id}", response_model=TranscribeJobStatus)
+async def get_transcribe_job_endpoint(job_id: str):
+    job = get_transcription_job(job_id)
+    if not job:
+        raise ServiceException(
+            status_code=404,
+            code="TRANSCRIBE_JOB_NOT_FOUND",
+            message="Transcription job not found",
+        )
+    return TranscribeJobStatus(**job)
+
+
+@router.post("/transcribe/jobs/{job_id}/cancel", response_model=TranscribeJobStatus)
+async def cancel_transcribe_job_endpoint(job_id: str):
+    job = cancel_transcription_job(job_id)
+    if not job:
+        raise ServiceException(
+            status_code=404,
+            code="TRANSCRIBE_JOB_NOT_FOUND",
+            message="Transcription job not found",
+        )
+    return TranscribeJobStatus(**job)
+
+
+@router.post("/subtitle/refine", response_model=SubtitleRefineResponse)
+async def refine_subtitles_endpoint(
+    req: SubtitleRefineRequest,
+    x_llm_api_key: Optional[str] = Header(default=None, alias="X-LLM-Api-Key"),
+):
+    """Clean up Whisper transcript into subtitle lines using Gemini.
+
+    Gemini may only reformat the provided text (line breaks, punctuation,
+    capitalization, optional translation). Any failure — missing key, blocked
+    or truncated response, invalid JSON — raises so core-api can fall back to
+    the deterministic rule-based splitter. This endpoint never invents lyrics.
+    """
+    if not x_llm_api_key:
+        raise ServiceException(
+            status_code=400,
+            code="LLM_KEY_NOT_CONFIGURED",
+            message="LLM API key is not configured",
+        )
+
+    segments = [seg.model_dump() for seg in req.segments]
+    try:
+        result = await llm_service.refine_subtitles(
+            segments=segments,
+            audio_language=req.audio_language,
+            subtitle_language=req.subtitle_language,
+            max_chars=req.max_chars,
+            max_lines=req.max_lines,
+            api_key=x_llm_api_key,
+        )
+        return SubtitleRefineResponse(
+            source="llm",
+            translated=result["translated"],
+            fallback_reason=None,
+            lines=result["lines"],
+        )
+    except InvalidLLMKeyException:
+        raise
+    except Exception as exc:
+        logger.warning("subtitle refine failed: %s", _short_error_message(exc))
+        raise ServiceException(
+            status_code=502,
+            code="SUBTITLE_REFINE_FAILED",
+            message="Subtitle refinement is temporarily unavailable",
+        )
 
 
 @router.post("/keywords/extract", response_model=KeywordExtractResponse)

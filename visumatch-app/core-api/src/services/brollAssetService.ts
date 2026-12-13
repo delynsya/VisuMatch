@@ -128,20 +128,40 @@ async function resolveRemoteClip(
   return clip;
 }
 
-async function downloadToFile(url: string, destination: string, maxBytes: number): Promise<number> {
+async function downloadToFile(
+  url: string,
+  destination: string,
+  maxBytes: number,
+  timeoutMs?: number,
+): Promise<number> {
   let response;
   try {
-    response = await guardedOpenStream(url);
+    response = await guardedOpenStream(url, timeoutMs ? { timeoutMs } : {});
   } catch (err) {
     if (err instanceof UnsafeUrlError) {
       throw new AppError(400, 'BROLL_URL_REJECTED', 'URL klip tidak lolos pemeriksaan keamanan.');
+    }
+    const raw = String((err as any)?.message || '');
+    if (/timed? ?out|timeout/i.test(raw)) {
+      throw new AppError(504, 'BROLL_DOWNLOAD_TIMEOUT', 'Unduhan klip melewati batas waktu.');
     }
     throw new AppError(502, 'BROLL_DOWNLOAD_FAILED', 'Gagal mengunduh klip dari sumbernya.');
   }
 
   if (response.status < 200 || response.status >= 300) {
     (response.stream as unknown as { destroy?: () => void }).destroy?.();
-    throw new AppError(502, 'BROLL_DOWNLOAD_FAILED', 'Sumber klip mengembalikan respons gagal.');
+    if (response.status === 403 || response.status === 429) {
+      throw new AppError(
+        502,
+        'BROLL_SOURCE_REJECTED',
+        `Sumber klip menolak permintaan (HTTP ${response.status}).`,
+      );
+    }
+    throw new AppError(
+      502,
+      'BROLL_DOWNLOAD_FAILED',
+      `Sumber klip mengembalikan respons gagal (HTTP ${response.status}).`,
+    );
   }
 
   const declaredLength = Number(response.headers['content-length']);
@@ -214,6 +234,10 @@ interface EnsureLocalBrollParams {
   externalId: string;
   externalFile?: string | null;
   searchQuery?: string;
+  /** Per-download timeout override (auto-generate uses a tighter budget). */
+  downloadTimeoutMs?: number;
+  /** Per-clip size cap override (auto-generate uses a smaller cap). */
+  maxBytesOverride?: number;
 }
 
 interface ExternalBrollRow {
@@ -281,13 +305,21 @@ export async function ensureLocalBrollClip(params: EnsureLocalBrollParams) {
   await fsp.mkdir(TEMP_DIR, { recursive: true });
 
   const tempPath = path.join(TEMP_DIR, `${key}-${crypto.randomUUID()}.tmp`);
-  const maxBytes = config.brollMaxDownloadBytes;
+  const maxBytes =
+    Number(params.maxBytesOverride) > 0
+      ? Number(params.maxBytesOverride)
+      : config.brollMaxDownloadBytes;
 
   try {
     let originalAbs = path.join(providerDir, `${key}${ext}`);
 
     if (!(await pathExists(originalAbs))) {
-      const size = await downloadToFile(clip.preview_url, tempPath, maxBytes);
+      const size = await downloadToFile(
+        clip.preview_url,
+        tempPath,
+        maxBytes,
+        params.downloadTimeoutMs,
+      );
 
       const probe = await probeMedia(tempPath);
       if (!probe || !probe.hasVideo) {

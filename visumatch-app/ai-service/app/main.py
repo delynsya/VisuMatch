@@ -3,7 +3,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from app.api.routes import router as api_router, stt_service
+from app.api.routes import router as api_router
+from app.services.stt import stt_service
 from app.core.config import settings
 from app.core.errors import ServiceException
 from app.schemas.api_models import HealthResponse
@@ -17,10 +18,27 @@ logger = logging.getLogger("ai_service")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Model Whisper dimuat sekali saat startup
-    logger.info("Initializing STT model...")
+    # Model Whisper dimuat sekali saat startup (single shared instance).
+    logger.info(
+        "Initializing STT model (model=%s device=%s compute_type=%s mock=%s)...",
+        settings.WHISPER_MODEL,
+        settings.WHISPER_DEVICE,
+        settings.WHISPER_COMPUTE_TYPE,
+        settings.MOCK_MODE,
+    )
     stt_service.load_model()
-    logger.info("STT model loaded successfully.")
+    if settings.MOCK_MODE:
+        logger.info("STT: MOCK_MODE aktif; transkripsi memakai data tiruan.")
+    elif stt_service.is_loaded():
+        logger.info(
+            "STT model loaded successfully (device efektif=%s).",
+            stt_service.health_info().get("whisper_device"),
+        )
+    else:
+        logger.error(
+            "STT model FAILED to load: %s",
+            stt_service.health_info().get("model_error"),
+        )
     yield
 
 
@@ -74,11 +92,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 # Health check endpoint (No Auth Required)
 @app.get("/health", response_model=HealthResponse)
 async def health_check():
-    return HealthResponse(
-        status="ok",
-        whisper_model_loaded=stt_service.is_loaded(),
-        mock_mode=settings.MOCK_MODE
-    )
+    return HealthResponse(status="ok", **stt_service.health_info())
 
 
 # Include authenticated v1 routes

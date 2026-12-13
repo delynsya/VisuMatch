@@ -76,7 +76,7 @@ const tracksHeight = computed(
 )
 
 const clipsForTrack = (trackId) =>
-  props.timeline.filter((clip) => (clip.track_layer || 'V2') === trackId)
+  props.timeline.filter((clip) => (clip.track_layer || 'V1') === trackId)
 
 const canDeleteTrack = (track) => {
   if (!track) return false

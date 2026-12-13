@@ -10,6 +10,7 @@ import {
   cleanupBrollAfterDeletion,
   collectProjectBrollIds,
 } from '../services/brollStorageService.js';
+import { removeTranscriptionCacheForProject } from '../services/transcriptionService.js';
 
 export async function createProjectHandler(request: FastifyRequest, reply: FastifyReply) {
   const parseResult = createProjectSchema.safeParse(request.body);
@@ -189,6 +190,9 @@ export async function deleteProjectHandler(request: FastifyRequest, reply: Fasti
   } catch (err) {
     request.log.warn(`Could not delete uploaded clip directory: ${userClipDir}`);
   }
+
+  // Cached transcripts contain lyrics; remove them with the project.
+  await removeTranscriptionCacheForProject(project.user_id, projectId);
 
   // Delete timeline rows first so the user_clip FK (RESTRICT) cannot block
   // the project cascade when uploaded clips are still referenced.

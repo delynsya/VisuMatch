@@ -72,6 +72,19 @@ class BaseLLMService(ABC):
     ) -> dict:
         pass
 
+    @abstractmethod
+    async def refine_subtitles(
+        self,
+        segments: List[dict],
+        audio_language: str,
+        subtitle_language: Optional[str],
+        max_chars: int,
+        max_lines: int,
+        api_key: str,
+        timeout_seconds: float = 45.0,
+    ) -> dict:
+        pass
+
 
 def _strip_json_codeblock(text: str) -> str:
     text = text.strip()
@@ -79,6 +92,28 @@ def _strip_json_codeblock(text: str) -> str:
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
         text = re.sub(r"\s*```$", "", text)
     return text.strip()
+
+
+def _clip_transcript(transcript: Optional[str], max_chars: int) -> "tuple[Optional[str], bool]":
+    """Keep the transcript within `max_chars`, preserving head and tail."""
+    text = str(transcript or "").strip()
+    if not text:
+        return None, False
+    limit = max(500, int(max_chars or 0))
+    if len(text) <= limit:
+        return text, False
+    head = int(limit * 0.6)
+    tail = limit - head
+    return f"{text[:head]} … {text[-tail:]}", True
+
+
+def _audio_context_timeout(transcript_len: int) -> float:
+    """Scale the LLM timeout with transcript size, bounded by config."""
+    base = float(settings.LLM_TIMEOUT_SEC)
+    per_1k = float(settings.LLM_TIMEOUT_PER_1K_CHARS)
+    cap = float(settings.LLM_TIMEOUT_MAX_SEC)
+    scaled = base + per_1k * (max(0, transcript_len) / 1000.0)
+    return max(base, min(cap, scaled))
 
 
 class GeminiLLMService(BaseLLMService):
@@ -98,7 +133,15 @@ class GeminiLLMService(BaseLLMService):
                 return await asyncio.wait_for(asyncio.to_thread(_call_gemini), timeout=timeout)
             return await asyncio.to_thread(_call_gemini)
         except asyncio.TimeoutError:
-            raise LLMUnavailableException("Gemini API call timed out")
+            # Our own wait_for fired: the provider was too slow to answer in time.
+            logger.warning(
+                "LLM request category=slow_response timeout=%.1fs model=%s",
+                timeout or 0.0,
+                model,
+            )
+            raise LLMUnavailableException(
+                f"Gemini API call timed out after {timeout:.0f}s (category=slow_response)"
+            )
         except genai_errors.APIError as e:
             code = getattr(e, "code", None)
             status_text = str(getattr(e, "status", "") or "").upper()
@@ -113,19 +156,266 @@ class GeminiLLMService(BaseLLMService):
                 or "not_found" in error_msg
             ):
                 raise LLMModelNotFoundException(model, " ".join(message.split())[:200])
+            # Quota / rate limiting is distinct from a slow or network failure.
+            if (
+                code == 429
+                or status_text in ("RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS")
+                or "quota" in error_msg
+                or "rate limit" in error_msg
+                or "rate_limit" in error_msg
+            ):
+                logger.warning(
+                    "LLM request category=quota code=%s status=%s model=%s",
+                    code,
+                    status_text,
+                    model,
+                )
+                raise LLMUnavailableException(
+                    f"Gemini API quota/rate limit (code={code}): {' '.join(message.split())[:200]}"
+                )
             # Check for invalid key errors (401 or specific message)
             if code in (401, 403):
                 raise InvalidLLMKeyException(f"Invalid Gemini API Key: {message}")
             if "api_key" in error_msg or "unauthorized" in error_msg or "permission" in error_msg:
                 raise InvalidLLMKeyException(f"Invalid Gemini API Key: {message}")
+            logger.warning(
+                "LLM request category=api_error code=%s status=%s model=%s",
+                code,
+                status_text,
+                model,
+            )
             raise LLMUnavailableException(f"Gemini API error: {message}")
         except Exception as e:
             error_msg = str(e).lower()
+            name = type(e).__name__
+            network_hint = name.lower()
+            is_network = any(
+                key in network_hint
+                for key in ("connect", "timeout", "network", "readtimeout", "remoteprotocol")
+            ) or any(
+                key in error_msg
+                for key in (
+                    "connection",
+                    "network",
+                    "temporary failure",
+                    "getaddrinfo",
+                    "name or service",
+                    "connection reset",
+                )
+            )
+            if is_network:
+                logger.warning(
+                    "LLM request category=network error=%s model=%s", name, model
+                )
+                raise LLMUnavailableException(
+                    f"Gemini network error ({name}): {' '.join(str(e).split())[:200]}"
+                )
             if "not found" in error_msg or "not_found" in error_msg:
                 raise LLMModelNotFoundException(model, " ".join(str(e).split())[:200])
             if "api key" in error_msg or "401" in error_msg or "403" in error_msg:
                 raise InvalidLLMKeyException("Invalid Gemini API Key")
+            logger.warning(
+                "LLM request category=unexpected error=%s model=%s", name, model
+            )
             raise LLMUnavailableException(f"Unexpected LLM error: {str(e)}")
+
+    async def _generate_content_full(
+        self, api_key: str, prompt: str, timeout: Optional[float] = None
+    ) -> str:
+        """Generate content and reject blocked or truncated responses.
+
+        Unlike ``_generate_content_async``, this inspects the candidate's
+        finish reason and prompt feedback. A response that is blocked or cut
+        short (e.g. MAX_TOKENS, SAFETY) is treated as a failure so the caller
+        can fall back to a deterministic result instead of using partial text.
+        """
+        model = settings.LLM_MODEL
+
+        def _call_gemini():
+            client = genai.Client(api_key=api_key)
+            return client.models.generate_content(model=model, contents=prompt)
+
+        try:
+            if timeout:
+                response = await asyncio.wait_for(
+                    asyncio.to_thread(_call_gemini), timeout=timeout
+                )
+            else:
+                response = await asyncio.to_thread(_call_gemini)
+        except asyncio.TimeoutError:
+            raise LLMUnavailableException(f"Gemini API call timed out after {timeout:.0f}s")
+        except genai_errors.APIError as e:
+            code = getattr(e, "code", None)
+            message = str(getattr(e, "message", "") or str(e))
+            error_msg = message.lower()
+            if code == 404 or "not found" in error_msg or "not_found" in error_msg:
+                raise LLMModelNotFoundException(model, " ".join(message.split())[:200])
+            if code in (401, 403):
+                raise InvalidLLMKeyException(f"Invalid Gemini API Key: {message}")
+            raise LLMUnavailableException(f"Gemini API error: {message}")
+        except Exception as e:
+            raise LLMUnavailableException(f"Unexpected LLM error: {str(e)}")
+
+        # Blocked prompt?
+        feedback = getattr(response, "prompt_feedback", None)
+        block_reason = getattr(feedback, "block_reason", None) if feedback else None
+        if block_reason:
+            raise LLMUnavailableException(f"Gemini blocked the prompt ({block_reason})")
+
+        candidates = getattr(response, "candidates", None) or []
+        if not candidates:
+            raise LLMUnavailableException("Gemini returned no candidates")
+
+        finish_reason = getattr(candidates[0], "finish_reason", None)
+        finish_name = str(finish_reason or "").upper()
+        # Accept only a normal stop. Anything else (MAX_TOKENS, SAFETY,
+        # RECITATION, ...) means the JSON is incomplete or unreliable.
+        normal = (
+            finish_name in ("", "NONE", "STOP", "FINISHREASON.STOP", "1")
+            and finish_reason is not None
+        )
+        if finish_reason is None:
+            normal = True  # SDK versions that omit finish_reason on success
+        if not normal:
+            raise LLMUnavailableException(
+                f"Gemini response incomplete (finish_reason={finish_name or 'unknown'})"
+            )
+
+        try:
+            text = getattr(response, "text", None)
+        except Exception:
+            # ``response.text`` raises when there are no usable parts (e.g.
+            # blocked output); treat it as an incomplete response.
+            text = None
+        if not text or not str(text).strip():
+            raise LLMUnavailableException("Gemini returned an empty response")
+        return str(text)
+
+    async def _generate_audio_context_with_retry(
+        self, api_key: str, prompt: str, timeout: float
+    ) -> str:
+        """One retry on timeout, with a slightly longer second attempt."""
+        try:
+            return await self._generate_content_async(api_key, prompt, timeout=timeout)
+        except LLMUnavailableException as exc:
+            if "timed out" not in str(exc).lower():
+                raise
+            retry_timeout = min(
+                max(timeout * 1.5, timeout + 10.0),
+                float(settings.LLM_TIMEOUT_MAX_SEC),
+            )
+            logger.warning(
+                "audio-context LLM timed out at %.1fs; retrying once at %.1fs",
+                timeout,
+                retry_timeout,
+            )
+            return await self._generate_content_async(api_key, prompt, timeout=retry_timeout)
+
+    async def refine_subtitles(
+        self,
+        segments: List[dict],
+        audio_language: str,
+        subtitle_language: Optional[str],
+        max_chars: int,
+        max_lines: int,
+        api_key: str,
+        timeout_seconds: float = 45.0,
+    ) -> dict:
+        translated = bool(
+            subtitle_language
+            and audio_language
+            and subtitle_language.lower() != audio_language.lower()
+        )
+
+        payload = [
+            {"start": float(s.get("start", 0)), "end": float(s.get("end", 0)), "text": str(s.get("text", ""))}
+            for s in segments
+        ]
+
+        if translated:
+            language_rule = (
+                f"Translate every line into '{subtitle_language}'. Keep the SAME number of "
+                "lines, in the SAME order, with the SAME start and end times as the input."
+            )
+        else:
+            language_rule = (
+                f"Keep the original language ('{audio_language}'). Do NOT translate."
+            )
+
+        prompt = f"""
+You are a subtitle formatter. You receive transcript segments produced by a
+speech-to-text engine. Your ONLY job is to format them into clean subtitle lines.
+
+ABSOLUTE RULES:
+1. Use ONLY the words present in the provided transcript. Do NOT add, invent,
+   guess, or recall any lyrics from memory. If a word is not in the transcript,
+   it must not appear in your output.
+2. You may fix spelling, capitalization and punctuation of the existing words.
+3. Split long segments into short subtitle lines of at most {max_chars} characters
+   and at most {max_lines} lines per cue.
+4. Keep each line's timing within the original segment's start/end.
+5. {language_rule}
+6. Output ONLY a valid JSON object, no markdown, matching this schema:
+{{
+  "lines": [
+    {{ "start": 0.0, "end": 2.5, "text": "subtitle text", "type": "lyric" }}
+  ]
+}}
+
+Transcript segments:
+{json.dumps(payload, ensure_ascii=False)}
+"""
+
+        raw = await self._generate_content_full(api_key, prompt, timeout=timeout_seconds)
+        if settings.SUBTITLE_DEBUG:
+            logger.info(
+                "[subtitle-debug] refine input lines=%d audio_lang=%s sub_lang=%s translated=%s",
+                len(payload),
+                audio_language,
+                subtitle_language or "(same)",
+                translated,
+            )
+            logger.info(
+                "[subtitle-debug] refine raw transcript: %s",
+                " ".join(str(p.get("text", "")) for p in payload)[:4000],
+            )
+            logger.info("[subtitle-debug] refine raw response:\n%s", str(raw)[:4000])
+        cleaned = _strip_json_codeblock(raw)
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            raise LLMUnavailableException("Gemini returned invalid JSON for subtitles")
+
+        lines = parsed.get("lines") if isinstance(parsed, dict) else None
+        if not isinstance(lines, list) or not lines:
+            raise LLMUnavailableException("Gemini returned no subtitle lines")
+
+        normalized: List[dict] = []
+        for item in lines:
+            if not isinstance(item, dict):
+                continue
+            try:
+                start = float(item.get("start", 0))
+                end = float(item.get("end", 0))
+            except (TypeError, ValueError):
+                continue
+            text = str(item.get("text", "")).strip()
+            if not text or end <= start:
+                continue
+            line_type = str(item.get("type", "lyric")).strip().lower()
+            normalized.append(
+                {
+                    "start": round(start, 3),
+                    "end": round(end, 3),
+                    "text": text,
+                    "type": "instrument" if line_type == "instrument" else "lyric",
+                }
+            )
+
+        if not normalized:
+            raise LLMUnavailableException("Gemini returned no usable subtitle lines")
+
+        return {"translated": translated, "lines": normalized}
 
     async def extract_keywords(
         self,
@@ -320,13 +610,18 @@ Rules:
         window_end = max(window_start + 0.5, min(window_end, float(duration)))
         window_length = window_end - window_start
 
+        clipped_transcript, transcript_truncated = _clip_transcript(
+            transcript, settings.LLM_MAX_TRANSCRIPT_CHARS
+        )
+
         payload = {
             "song_title": song_title,
             "artist": artist,
             "genre": genre,
             "context_hint": context_hint,
             "mood_hint": mood_hint,
-            "transcript": transcript,
+            "transcript": clipped_transcript,
+            "transcript_truncated": transcript_truncated,
             "duration": round(window_length, 2),
             "range_start": round(window_start, 2),
             "range_end": round(window_end, 2),
@@ -386,7 +681,20 @@ Rules:
 
         logger.debug("final audio-context prompt sent to model:\n%s", prompt)
 
-        raw_response = await self._generate_content_async(api_key, prompt, timeout=45.0)
+        # Scale the timeout with the (clipped) transcript size and retry once on
+        # a timeout instead of immediately falling back to heuristic keywords.
+        request_timeout = _audio_context_timeout(len(clipped_transcript or ""))
+        logger.info(
+            "audio-context LLM: model=%s transcript_chars=%d prompt_chars=%d truncated=%s timeout=%.1fs",
+            settings.LLM_MODEL,
+            len(clipped_transcript or ""),
+            len(prompt),
+            transcript_truncated,
+            request_timeout,
+        )
+        raw_response = await self._generate_audio_context_with_retry(
+            api_key, prompt, request_timeout
+        )
         logger.debug("raw audio-context model response:\n%s", raw_response)
         cleaned = _strip_json_codeblock(raw_response)
 

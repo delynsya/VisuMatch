@@ -395,6 +395,10 @@ async function main(): Promise<void> {
     const absolute = resolveStoragePath(user.avatar_path);
     if (absolute) fileCandidates.add(absolute);
   }
+  // Cached transcripts (lyrics) are per user; remove the whole user directory.
+  for (const user of targets) {
+    fileCandidates.add(path.join(STORAGE_ROOT, 'transcription-cache', String(user.user_id)));
+  }
 
   const existingFiles: string[] = [];
   for (const candidate of fileCandidates) {

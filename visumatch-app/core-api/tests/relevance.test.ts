@@ -201,3 +201,66 @@ describe('SearchService honest empty state', () => {
     expect(res.message).toBe('Tidak ada klip untuk "jackie chan".');
   });
 });
+
+describe('SearchService pagination metadata and per-page cache', () => {
+  const emptyInternal: InternalSearchRepository = {
+    search: async (): Promise<BRollSearchResult[]> => [],
+  };
+
+  function gameClip(id: string): BRollSearchResult {
+    return {
+      id,
+      source: 'external',
+      provider: 'pixabay',
+      title: `game ${id}`,
+      thumbnail_url: `http://img.com/${id}`,
+      preview_url: `http://video.com/${id}`,
+      duration: 10,
+      width: 1920,
+      height: 1080,
+      tags: ['game', 'gaming'],
+    };
+  }
+
+  it('returns total/hasMore/perPage and caches each page', async () => {
+    let calls = 0;
+    const pixabayWithMeta = {
+      search: async (): Promise<BRollSearchResult[]> => [gameClip('p1')],
+      searchWithMeta: async (): Promise<{
+        results: BRollSearchResult[];
+        total: number;
+        capped: boolean;
+      }> => {
+        calls += 1;
+        return { results: [gameClip('p1')], total: 500, capped: true };
+      },
+    };
+    const provider = {
+      search: async () => [] as BRollSearchResult[],
+      pixabay: pixabayWithMeta,
+      pexels: { search: async () => [] as BRollSearchResult[] },
+    } as unknown as ExternalSearchProvider;
+
+    const service = new searchService.constructor(provider, emptyInternal, []);
+    const options = {
+      query: 'game',
+      source: 'pixabay' as const,
+      page: 1,
+      perPage: 24,
+      orientation: 'landscape',
+    };
+
+    const first = await service.searchBroll(options);
+    expect(first.page).toBe(1);
+    expect(first.perPage).toBe(24);
+    expect(first.total).toBe(500);
+    expect(first.hasMore).toBe(true);
+    expect(first.sources).toContain('pixabay');
+    expect(first.limits.join(' ')).toContain('500');
+
+    // Same page again must be served from cache (provider called once).
+    const second = await service.searchBroll(options);
+    expect(second.total).toBe(500);
+    expect(calls).toBe(1);
+  });
+});

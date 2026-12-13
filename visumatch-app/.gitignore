@@ -40,3 +40,8 @@ __screenshots__/
 
 # Vite
 *.timestamp-*-*.mjs
+
+# Runtime storage (uploads, editor state with subtitle lyrics, transcription cache).
+# Never commit: it contains user media and lyrics. Files already tracked must be
+# untracked manually with `git rm --cached <path>`.
+storage/

@@ -667,6 +667,8 @@ async function removeProjectArtifacts(
       path.join(config.storageRoot, 'aroll', String(projectId)),
       path.join(config.storageRoot, 'audio-context', String(projectId)),
       path.join(config.storageRoot, 'user-clips', String(userId), String(projectId)),
+      // Cached transcripts (lyrics) must not survive account deletion.
+      path.join(config.storageRoot, 'transcription-cache', String(userId), String(projectId)),
     ];
     for (const target of targets) {
       await fsp.rm(target, { recursive: true, force: true }).catch((err) => {

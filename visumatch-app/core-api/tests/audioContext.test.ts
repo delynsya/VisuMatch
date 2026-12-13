@@ -24,6 +24,13 @@ vi.mock('../src/integrations/externalSearchProvider.js', () => ({
   dynamicExternalSearchProvider: { search: mocks.search },
 }));
 
+vi.mock('../src/integrations/broll/wikimediaClient.js', () => ({
+  wikimediaClient: { name: 'wikimedia', search: async () => [] },
+}));
+vi.mock('../src/integrations/broll/internetArchiveClient.js', () => ({
+  internetArchiveClient: { name: 'internet_archive', search: async () => [] },
+}));
+
 vi.mock('../src/utils/prisma.js', () => {
   const tx = {
     timeline_EDL: { deleteMany: mocks.txDeleteMany, create: mocks.txCreate },

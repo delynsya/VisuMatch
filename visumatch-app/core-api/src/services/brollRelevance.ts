@@ -5,6 +5,23 @@ const STOPWORDS = new Set([
   'yang', 'dan', 'di', 'ke', 'dari', 'untuk', 'dengan', 'pada', 'adalah',
 ]);
 
+/**
+ * Generic words that appear in countless tags and therefore must not, on their
+ * own, make a result relevant. They are counted with a low weight and can
+ * never satisfy the "core topic" requirement.
+ */
+export const GENERIC_TOKENS = new Set([
+  'playing', 'play', 'screen', 'computer', 'digital', 'background', 'video',
+  'footage', 'clip', 'shot', 'cinematic', 'motion', 'animation', 'abstract',
+  'technology', 'entertainment', 'hobby', 'indoors', 'outdoor', 'fun', 'light',
+  'lights', 'color', 'colorful', 'blur', 'bokeh', 'slow', 'modern', 'concept',
+  'design', 'style', 'template', 'wallpaper', 'beautiful', 'hd', '4k', 'close',
+  'up', 'scene', 'concept', 'sequence',
+]);
+
+const GENERIC_WEIGHT = 0.25;
+const CORE_WEIGHT = 1;
+
 export const MIN_RELEVANCE_SCORE = 0.2;
 export const MIN_ACCEPTABLE_SCORE = 0.08;
 
@@ -160,6 +177,154 @@ export interface RelevanceTarget {
   title?: string;
 }
 
+export interface RelevanceOptions {
+  minExactMatches?: number;
+  minCoverage?: number;
+  /** Terms that immediately disqualify a result (e.g. cards, poker, casino). */
+  negatives?: string[];
+}
+
+export interface RelevanceAssessment {
+  relevant: boolean;
+  score: number;
+  matchType: 'direct' | 'metaphor' | 'none';
+  coreMatched: boolean;
+  matchedTags: string[];
+  exactMatches: number;
+  variantMatches: number;
+  coverage: number;
+}
+
+function textsFor(result: RelevanceTarget): string[] {
+  const tags = Array.isArray(result.tags) ? result.tags.filter(Boolean) : [];
+  return tags.length > 0 ? tags : [String(result.title || '')];
+}
+
+function matchesNegative(texts: string[], negatives: string[]): boolean {
+  if (!negatives || negatives.length === 0) return false;
+  const haystack = texts.join(' ').toLowerCase();
+  for (const term of negatives) {
+    const needle = String(term || '').toLowerCase().trim();
+    if (!needle) continue;
+    if (needle.includes(' ') || needle.includes('-')) {
+      if (haystack.includes(needle) || haystack.includes(needle.replace(/-/g, ' '))) return true;
+      continue;
+    }
+    if (new RegExp(`\\b${needle}\\b`, 'i').test(haystack)) return true;
+  }
+  return false;
+}
+
+/**
+ * Detailed relevance decision with direct/metaphor classification.
+ *
+ * Rules (stricter than the old 0.6-coverage rule):
+ * - Generic words (playing, screen, computer, digital, background) carry a low
+ *   weight and cannot satisfy the core-topic requirement on their own.
+ * - A single-word query needs one exact/variant match.
+ * - A multi-word query needs at least two core-token matches (or the full
+ *   phrase). This replaces the old "coverage >= 0.6" acceptance, which let
+ *   clips like "playing cards ... game ... screen" pass a "playing video game
+ *   on computer screen" query.
+ * - Negative terms always disqualify a result.
+ */
+export function assessBrollRelevance(
+  query: string,
+  result: RelevanceTarget,
+  options: RelevanceOptions = {},
+): RelevanceAssessment {
+  const texts = textsFor(result);
+  const tokens = tokenize(query);
+  const empty: RelevanceAssessment = {
+    relevant: false,
+    score: 0,
+    matchType: 'none',
+    coreMatched: false,
+    matchedTags: [],
+    exactMatches: 0,
+    variantMatches: 0,
+    coverage: 0,
+  };
+  if (tokens.length === 0) return empty;
+  if (matchesNegative(texts, options.negatives || [])) return empty;
+
+  const tagTokens = tagTokenSet(texts);
+  const tagForms = tagFormSet(tagTokens);
+  const normalizedTags = texts.map((tag) => String(tag).toLowerCase());
+  const phrase = tokens.join(' ');
+  const phraseMatch = phrase.length > 3 && normalizedTags.some((tag) => tag.includes(phrase));
+
+  const coreTokens = tokens.filter((token) => !GENERIC_TOKENS.has(token));
+  let exact = 0;
+  let variant = 0;
+  let coreMatched = 0;
+  let weightedMatched = 0;
+  let weightedTotal = 0;
+  const matchedTags: string[] = [];
+
+  const tagFor = (token: string): string => {
+    const hit = (result.tags || []).find((tag) =>
+      tokenize(String(tag)).some(
+        (tagToken) =>
+          tagToken === token ||
+          Array.from(tokenForms(token)).some((form) => tokenForms(tagToken).has(form)),
+      ),
+    );
+    return String(hit || token);
+  };
+
+  for (const token of tokens) {
+    const isGeneric = GENERIC_TOKENS.has(token);
+    const weight = isGeneric ? GENERIC_WEIGHT : CORE_WEIGHT;
+    weightedTotal += weight;
+
+    let strength = 0;
+    if (tagTokens.has(token)) {
+      exact += 1;
+      strength = 1;
+    } else if (Array.from(tokenForms(token)).some((form) => tagForms.has(form))) {
+      variant += 1;
+      strength = 0.85;
+    }
+
+    if (strength > 0) {
+      weightedMatched += weight * strength;
+      if (!isGeneric) coreMatched += 1;
+      const tag = tagFor(token);
+      if (!matchedTags.includes(tag)) matchedTags.push(tag);
+    }
+  }
+
+  const coverage = weightedTotal > 0 ? weightedMatched / weightedTotal : 0;
+  const matched = exact + variant;
+
+  let relevant = false;
+  if (coreTokens.length === 0) {
+    // A query made only of generic words has no core topic to match, so it can
+    // never make a result relevant on its own.
+    relevant = false;
+  } else if (tokens.length === 1) {
+    relevant = exact >= 1 || variant >= 1;
+  } else if (phraseMatch) {
+    relevant = true;
+  } else {
+    const requiredCore = coreTokens.length >= 2 ? 2 : 1;
+    relevant = coreMatched >= requiredCore;
+  }
+
+  const score = Math.min(1, coverage);
+  return {
+    relevant,
+    score,
+    matchType: relevant ? 'direct' : 'none',
+    coreMatched: coreMatched > 0,
+    matchedTags,
+    exactMatches: exact,
+    variantMatches: variant,
+    coverage,
+  };
+}
+
 /**
  * Decide whether a provider result is genuinely related to the query.
  * When a provider does not expose tags (Pexels), the title is used as a
@@ -168,22 +333,61 @@ export interface RelevanceTarget {
 export function isRelevantBrollResult(
   query: string,
   result: RelevanceTarget,
-  options: { minExactMatches?: number; minCoverage?: number } = {},
+  options: RelevanceOptions = {},
 ): boolean {
-  const tags = Array.isArray(result.tags) ? result.tags.filter(Boolean) : [];
-  const texts = tags.length > 0 ? tags : [String(result.title || '')];
-  const metrics = getRelevanceMetrics(query, texts);
+  return assessBrollRelevance(query, result, options).relevant;
+}
 
-  if (metrics.queryTokenCount === 0) return false;
-  if (metrics.phraseMatch) return true;
-  if (metrics.queryTokenCount === 1) {
-    return metrics.exactMatches >= 1 || metrics.variantMatches >= 1;
+/**
+ * Game-topic relevance: a clip is "direct" only when it actually names the game;
+ * gameplay/voxel/pixel themes are "metaphor" ("tema terdekat"); everything else
+ * (wooden toy blocks, sunsets, playing cards) is rejected.
+ */
+export const GAMEPLAY_SIGNALS = new Set([
+  'game', 'gaming', 'gamer', 'gameplay', 'videogame', 'games',
+  'voxel', 'pixel', 'block', 'blocks', 'sandbox', 'esports', 'esport',
+]);
+
+export function assessGameTopicMatch(
+  gameName: string,
+  result: RelevanceTarget,
+  negatives: string[] = [],
+): { matchType: 'direct' | 'metaphor' | 'none'; matchedTags: string[] } {
+  const texts = textsFor(result);
+  if (matchesNegative(texts, negatives)) {
+    return { matchType: 'none', matchedTags: [] };
   }
 
-  const matched = metrics.exactMatches + metrics.variantMatches;
-  const minExact = options.minExactMatches ?? MIN_EXACT_TOKEN_MATCHES;
-  const minCoverage = options.minCoverage ?? MIN_RELEVANCE_COVERAGE;
-  return matched >= minExact || matched / metrics.queryTokenCount >= minCoverage;
+  const nameTokens = tokenize(gameName);
+  const tagTokens = tagTokenSet(texts);
+  const nameHit = nameTokens.every(
+    (token) =>
+      tagTokens.has(token) ||
+      Array.from(tokenForms(token)).some((form) => tagFormSet(tagTokens).has(form)),
+  );
+  if (nameHit && nameTokens.length > 0) {
+    return {
+      matchType: 'direct',
+      matchedTags: nameTokens.map((token) => (result.tags || []).find((tag) =>
+        tokenize(String(tag)).includes(token)) || token),
+    };
+  }
+
+  const signals = new Set<string>();
+  const matchedTags: string[] = [];
+  for (const tag of result.tags || []) {
+    for (const token of tokenize(String(tag))) {
+      if (GAMEPLAY_SIGNALS.has(token) && !signals.has(token)) {
+        signals.add(token);
+        if (!matchedTags.includes(String(tag))) matchedTags.push(String(tag));
+      }
+    }
+  }
+
+  if (signals.size >= 2) {
+    return { matchType: 'metaphor', matchedTags };
+  }
+  return { matchType: 'none', matchedTags: [] };
 }
 
 /**
@@ -195,7 +399,7 @@ export function isRelevantBrollResult(
 export function isRelevantToAnyQuery(
   queries: string[],
   result: RelevanceTarget,
-  options: { minExactMatches?: number; minCoverage?: number } = {},
+  options: RelevanceOptions = {},
 ): boolean {
   const unique = Array.from(
     new Set((queries || []).map((query) => String(query || '').trim()).filter(Boolean)),
