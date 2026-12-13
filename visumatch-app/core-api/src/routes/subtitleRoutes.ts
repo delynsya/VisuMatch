@@ -33,6 +33,9 @@ export function registerSubtitleRoutes(app: FastifyInstance) {
           properties: {
             audioLanguage: { type: 'string' },
             subtitleLanguage: { type: 'string' },
+            // Used parts of the song (source/timeline windows). Cues are
+            // filtered and returned in timeline time when provided.
+            audioWindows: { type: 'array' },
           },
         },
       },

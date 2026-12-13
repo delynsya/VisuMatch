@@ -45,3 +45,17 @@ __screenshots__/
 # Never commit: it contains user media and lyrics. Files already tracked must be
 # untracked manually with `git rm --cached <path>`.
 storage/
+
+# Python / ai-service (virtualenv, bytecode)
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Whisper / ML model weights (never commit large binaries)
+*.bin
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.ckpt

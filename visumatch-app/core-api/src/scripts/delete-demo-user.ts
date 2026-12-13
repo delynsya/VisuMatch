@@ -9,6 +9,7 @@ import {
   deleteUnreferencedBrollRows,
   removeOrphanBrollFiles,
 } from '../services/brollStorageService.js';
+import { transcriptionCacheUserDir } from '../services/transcriptionService.js';
 
 const prisma = new PrismaClient();
 const STORAGE_ROOT = path.resolve(config.storageRoot);
@@ -397,7 +398,7 @@ async function main(): Promise<void> {
   }
   // Cached transcripts (lyrics) are per user; remove the whole user directory.
   for (const user of targets) {
-    fileCandidates.add(path.join(STORAGE_ROOT, 'transcription-cache', String(user.user_id)));
+    fileCandidates.add(transcriptionCacheUserDir(user.user_id));
   }
 
   const existingFiles: string[] = [];

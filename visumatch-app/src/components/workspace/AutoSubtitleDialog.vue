@@ -7,6 +7,9 @@ const props = defineProps({
   open: { type: Boolean, default: false },
   projectId: { type: [String, Number], default: null },
   songDuration: { type: Number, default: 0 },
+  // Used parts of the song (source/timeline windows). When provided the backend
+  // returns review cues already filtered to these windows in TIMELINE time.
+  audioWindows: { type: Array, default: () => [] },
 })
 
 const emit = defineEmits(['close', 'apply'])
@@ -36,7 +39,9 @@ const errorText = ref('')
 const jobId = ref(null)
 const result = ref(null)
 const lines = ref([])
+const droppedLines = ref([])
 const showRaw = ref(false)
+const showDropped = ref(false)
 const shiftSeconds = ref(0)
 
 let pollTimer = null
@@ -66,6 +71,29 @@ const rawText = computed(() => {
 })
 const hasRaw = computed(() => rawText.value.length > 0)
 
+const fallbackCategoryLabel = computed(() => {
+  const labels = {
+    quota: 'Kuota Gemini',
+    network: 'Jaringan ke Gemini',
+    slow_response: 'Gemini lambat merespons',
+    api_error: 'Error layanan Gemini',
+    model_not_found: 'Model Gemini tidak ditemukan',
+    invalid_key: 'API key Gemini tidak valid',
+  }
+  const category = result.value?.fallback_category
+  return category ? labels[category] || category : ''
+})
+
+const droppedReasonLabel = (reason) => {
+  const labels = {
+    cta_non_speech: 'Frasa penutup/ajakan di bagian tanpa vokal',
+    single_word_cta: 'Ajakan singkat di bagian tanpa vokal',
+    junk: 'Bukan teks/lirik (kebisingan)',
+    repeat_loop: 'Pengulangan Whisper berturut-turut',
+  }
+  return labels[reason] || 'Terdeteksi halusinasi'
+}
+
 const reset = () => {
   stopPolling()
   status.value = 'idle'
@@ -75,7 +103,9 @@ const reset = () => {
   jobId.value = null
   result.value = null
   lines.value = []
+  droppedLines.value = []
   showRaw.value = false
+  showDropped.value = false
   shiftSeconds.value = 0
 }
 
@@ -104,9 +134,40 @@ const applyResult = (job) => {
     lowConfidence: cue.lowConfidence === true,
     repeated: cue.repeated === true,
   }))
+  droppedLines.value = (job.result?.dropped_cues || []).map((cue, index) => ({
+    key: `d-${index}-${cue.start}`,
+    start: cue.start,
+    end: cue.end,
+    text: cue.text,
+    reason: cue.reason || 'junk',
+  }))
   status.value = 'review'
   progress.value = 100
   stage.value = 'Selesai'
+}
+
+const restoreDropped = (index) => {
+  const item = droppedLines.value[index]
+  if (!item) return
+  droppedLines.value = droppedLines.value.filter((_, i) => i !== index)
+  lines.value = [
+    ...lines.value,
+    {
+      key: `restored-${Date.now()}-${item.start}`,
+      start: item.start,
+      end: item.end,
+      text: item.text,
+      type: 'lyric',
+      lowConfidence: false,
+      repeated: false,
+    },
+  ].sort((a, b) => a.start - b.start)
+}
+
+const restoreAllDropped = () => {
+  for (let index = droppedLines.value.length - 1; index >= 0; index -= 1) {
+    restoreDropped(index)
+  }
 }
 
 const poll = async () => {
@@ -148,6 +209,7 @@ const start = async () => {
     const res = await api.startAutoSubtitle(props.projectId, {
       audioLanguage: resolveAudioLanguage() || 'auto',
       subtitleLanguage: resolveSubtitleLanguage(),
+      audioWindows: props.audioWindows?.length ? props.audioWindows : undefined,
     })
     if (token !== requestToken) return
     jobId.value = res.job_id
@@ -196,6 +258,9 @@ const applyToTimeline = () => {
     shiftSeconds: Number(shiftSeconds.value) || 0,
     source: result.value?.source,
     fallbackReason: result.value?.fallback_reason,
+    // Cue times are already timeline time when the backend mapped them through
+    // the used audio windows; the parent must then skip source->timeline mapping.
+    timelineMapped: result.value?.timeline_mapped === true,
   })
   emit('close')
 }
@@ -352,8 +417,61 @@ onBeforeUnmount(() => {
                 v-if="result?.fallback_reason"
                 class="rounded-chip border border-ochre/40 bg-ochre/10 px-2 py-1 text-[10px] leading-relaxed text-ochre"
               >
+                <span v-if="fallbackCategoryLabel" class="font-semibold">[{{ fallbackCategoryLabel }}]</span>
                 Alasan mode cadangan: {{ result.fallback_reason }}
               </p>
+              <p
+                v-if="result?.timeline_mapped"
+                class="rounded-chip border border-brand/40 bg-brand/10 px-2 py-1 text-[10px] leading-relaxed text-brand"
+              >
+                Waktu di bawah sudah dalam waktu timeline; hanya bagian lagu yang masih dipakai yang ditampilkan.
+              </p>
+            </div>
+
+            <div
+              v-if="droppedLines.length > 0"
+              class="rounded-card border border-ochre/40 bg-ochre/10 p-2 text-[11px] leading-relaxed text-ochre"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold">
+                  {{ droppedLines.length }} baris dibuang sebagai halusinasi
+                </span>
+                <button
+                  type="button"
+                  class="rounded-chip border border-ochre/50 bg-ochre/15 px-2 py-0.5 text-[10px] font-medium text-ochre transition-colors hover:bg-ochre/25"
+                  @click="showDropped = !showDropped"
+                >
+                  {{ showDropped ? 'Sembunyikan' : 'Tinjau' }}
+                </button>
+              </div>
+              <p class="mt-1 text-[10px] text-ochre/90">
+                Dibuang hanya bila bagian itu terdeteksi bukan ucapan. Pulihkan bila ternyata lirik sah.
+              </p>
+              <div v-if="showDropped" class="mt-2 space-y-1">
+                <div
+                  v-for="(item, index) in droppedLines"
+                  :key="item.key"
+                  class="flex items-center gap-2 rounded-chip border border-ochre/30 bg-panel/60 px-2 py-1"
+                >
+                  <span class="shrink-0 font-mono text-[10px] text-mist">{{ formatTime(item.start) }}</span>
+                  <span class="min-w-0 flex-1 truncate text-[11px] text-ink">{{ item.text }}</span>
+                  <span class="shrink-0 text-[9px] text-ochre/90">{{ droppedReasonLabel(item.reason) }}</span>
+                  <button
+                    type="button"
+                    class="shrink-0 rounded-chip border border-brand/40 bg-brand/15 px-2 py-0.5 text-[10px] font-medium text-brand transition-colors hover:bg-brand/25"
+                    @click="restoreDropped(index)"
+                  >
+                    Pulihkan
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  class="mt-1 rounded-chip border border-ochre/50 bg-ochre/15 px-2 py-1 text-[10px] font-medium text-ochre transition-colors hover:bg-ochre/25"
+                  @click="restoreAllDropped"
+                >
+                  Pulihkan semua
+                </button>
+              </div>
             </div>
 
             <div class="flex flex-wrap items-center justify-between gap-2">

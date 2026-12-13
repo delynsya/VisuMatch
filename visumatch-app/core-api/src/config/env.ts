@@ -53,6 +53,11 @@ function positiveNumber(raw: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function negativeNumber(raw: string | undefined, fallback: number): number {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed < 0 ? parsed : fallback;
+}
+
 export const config = {
   port: parseInt(process.env.PORT || '3000', 10),
   host: process.env.HOST || '0.0.0.0',
@@ -158,6 +163,21 @@ export const config = {
   subtitleMaxTokenChangeRatio: ratio(process.env.SUBTITLE_MAX_TOKEN_CHANGE_RATIO, 0.35),
   // Verbose subtitle diagnostics (raw vs refined text, confidence). No secrets.
   subtitleDebug: process.env.SUBTITLE_DEBUG === 'true',
+  // Extra closing/CTA phrases that Whisper tends to hallucinate on
+  // instrumental parts (comma separated). Only dropped when the segment is
+  // flagged as non-speech (low confidence / high no_speech), never a real lyric.
+  subtitleHallucinationPhrases: (process.env.SUBTITLE_HALLUCINATION_PHRASES || '')
+    .split(',')
+    .map((value) => value.trim().toLowerCase())
+    .filter(Boolean),
+  // Single-word calls to action ("like", "share", ...). Dropped only when the
+  // segment itself looks like non-speech, so a genuine one-word lyric survives.
+  subtitleSingleWordCtas: (process.env.SUBTITLE_SINGLE_WORD_CTAS || 'like,share,subscribe,subrek,subcribe')
+    .split(',')
+    .map((value) => value.trim().toLowerCase())
+    .filter(Boolean),
+  subtitleNoSpeechThreshold: ratio(process.env.SUBTITLE_NO_SPEECH_THRESHOLD, 0.6),
+  subtitleAvgLogprobThreshold: negativeNumber(process.env.SUBTITLE_AVG_LOGPROB_THRESHOLD, -0.8),
 
   // Transcription timeout scales with audio length instead of a fixed 5 min.
   // timeout = max(minMs, audioDurationSec * 1000 * factor).

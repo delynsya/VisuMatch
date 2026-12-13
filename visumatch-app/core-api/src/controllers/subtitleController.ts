@@ -11,15 +11,19 @@ import {
 import { pipelineService } from '../services/pipelineService.js';
 import {
   buildSubtitles,
-  cleanWhisperSegments,
+  buildLyricCues,
+  cleanWhisperSegmentsWithReport,
   insertInstrumentalCues,
   markRepeatedCues,
   validateSameLanguage,
   validateTranslation,
+  type HallucinationConfig,
   type SubtitleCue,
   type SubtitleOptions,
   type WhisperSegment,
 } from '../services/subtitleService.js';
+import { validateAudioWindows, type AudioWindow } from '../services/audioWindows.js';
+import { mapCuesToTimeline } from '../services/subtitleTimeline.js';
 import {
   createSubtitleJob,
   getSubtitleJob,
@@ -65,6 +69,58 @@ function resolveSubtitleLanguage(raw: unknown): string | null {
 
 function countLowConfidence(cues: SubtitleCue[]): number {
   return cues.filter((cue) => cue.type === 'lyric' && cue.lowConfidence === true).length;
+}
+
+/**
+ * Turn a Gemini/ai-service failure into a category + human-readable reason so
+ * the UI can say WHY it fell back instead of only showing "502".
+ * The 502 originates in the ai-service (its call to Gemini failed); core-api
+ * forwards that status. Categories: quota, network, slow_response, api_error,
+ * model_not_found, invalid_key, unknown.
+ */
+export function describeGeminiFailure(err: any): {
+  category: string;
+  message: string;
+} {
+  const code = String(err?.code || '');
+  const rawMessage = String(err?.message || '').trim();
+  const lowered = rawMessage.toLowerCase();
+  const categoryFromErr = String(err?.category || '').toLowerCase();
+
+  const category = (() => {
+    if (categoryFromErr) return categoryFromErr;
+    if (code === 'LLM_MODEL_NOT_FOUND' || /model .*not found|not_found/.test(lowered)) {
+      return 'model_not_found';
+    }
+    if (code === 'INVALID_LLM_KEY' || /api key|unauthori[sz]ed|permission/.test(lowered)) {
+      return 'invalid_key';
+    }
+    if (/quota|resource_exhausted|rate limit|too many requests|429/.test(lowered)) {
+      return 'quota';
+    }
+    if (/timed out|timeout|slow_response|deadline/.test(lowered)) return 'slow_response';
+    if (/network|econnrefused|etimedout|econnreset|dns|enotfound/.test(lowered)) {
+      return 'network';
+    }
+    if (code === 'AI_SERVICE_UNAVAILABLE') return 'network';
+    return 'api_error';
+  })();
+
+  const labels: Record<string, string> = {
+    quota: 'kuota Gemini habis/terlalu banyak permintaan',
+    network: 'koneksi ke layanan AI/Gemini gagal',
+    slow_response: 'Gemini terlalu lama merespons',
+    api_error: 'layanan Gemini mengembalikan error',
+    model_not_found: 'model Gemini tidak ditemukan (periksa LLM_MODEL)',
+    invalid_key: 'API key Gemini tidak valid',
+  };
+
+  // Keep the provider detail short and never include the key itself.
+  const detail = rawMessage ? `: ${rawMessage.slice(0, 160)}` : '';
+  return {
+    category,
+    message: `${labels[category] || labels.api_error}${detail}`,
+  };
 }
 
 function buildRawSegments(cleaned: WhisperSegment[]): SubtitleRawSegment[] {
@@ -135,6 +191,15 @@ function subtitleOptions(duration: number, lowConfidence: boolean): SubtitleOpti
   };
 }
 
+function hallucinationConfig(): HallucinationConfig {
+  return {
+    closingPhrases: config.subtitleHallucinationPhrases || [],
+    singleWordCtas: config.subtitleSingleWordCtas || [],
+    noSpeechThreshold: config.subtitleNoSpeechThreshold,
+    avgLogprobThreshold: config.subtitleAvgLogprobThreshold,
+  };
+}
+
 function clampCues(cues: SubtitleCue[], duration: number): SubtitleCue[] {
   return cues
     .map((cue) => ({
@@ -145,6 +210,78 @@ function clampCues(cues: SubtitleCue[], duration: number): SubtitleCue[] {
     .filter((cue) => cue.end - cue.start >= 0.1 && cue.text.trim().length > 0);
 }
 
+/**
+ * Convert source-time cues to timeline cues when audio windows are used. Cues
+ * outside the used audio are dropped (returned separately so the review screen
+ * can explain what happened); a cue spanning two windows is duplicated.
+ */
+function mapResultToTimeline(
+  cues: SubtitleCue[],
+  windows: AudioWindow[] | null,
+): {
+  cues: SubtitleCue[];
+  dropped: { start: number; end: number; text: string; type: string; reason: string }[];
+  timelineMapped: boolean;
+} {
+  if (!windows || windows.length === 0) {
+    return { cues, dropped: [], timelineMapped: false };
+  }
+  const mapped = mapCuesToTimeline(cues, windows);
+  return {
+    cues: mapped.cues.map((cue) => ({
+      start: cue.start,
+      end: cue.end,
+      text: cue.text,
+      type: cue.type,
+      lowConfidence: cue.lowConfidence,
+      repeated: cue.repeated,
+    })),
+    dropped: mapped.dropped,
+    timelineMapped: true,
+  };
+}
+
+/**
+ * Turn hallucination-dropped source segments into timeline cues that the user
+ * can restore. Only cues that land inside a used window are restorable.
+ */
+function droppedToTimelineCues(
+  dropped: { start: number; end: number; text: string; reason: string }[],
+  windows: AudioWindow[] | null,
+  options: SubtitleOptions,
+): { start: number; end: number; text: string; reason: string }[] {
+  if (!dropped || dropped.length === 0) return [];
+  const cues: SubtitleCue[] = [];
+  const reasonByKey = new Map<string, string>();
+  for (const item of dropped) {
+    const built = buildLyricCues(
+      [{ start: item.start, end: item.end, text: item.text }],
+      options,
+    );
+    for (const cue of built) {
+      const key = `${cue.start}|${cue.end}|${cue.text}`;
+      reasonByKey.set(key, item.reason);
+      cues.push(cue);
+    }
+  }
+  if (!windows || windows.length === 0) {
+    return cues.map((cue) => ({
+      start: cue.start,
+      end: cue.end,
+      text: cue.text,
+      reason: reasonByKey.get(`${cue.start}|${cue.end}|${cue.text}`) || 'junk',
+    }));
+  }
+  const mapped = mapCuesToTimeline(cues, windows);
+  return mapped.cues.map((cue) => ({
+    start: cue.start,
+    end: cue.end,
+    text: cue.text,
+    reason:
+      reasonByKey.get(`${cue.sourceStart}|${cue.sourceEnd}|${cue.text}`) || 'junk',
+  }));
+}
+
 interface RunParams {
   job: SubtitleJob;
   relativeFilePath: string;
@@ -152,10 +289,20 @@ interface RunParams {
   mediaId: number | null;
   audioLanguage: string; // 'auto' | code
   subtitleLanguage: string | null;
+  /** Used parts of the song; cues are mapped to timeline time before review. */
+  audioWindows: AudioWindow[] | null;
 }
 
 async function runJob(params: RunParams): Promise<void> {
-  const { job, relativeFilePath, mediaDuration, mediaId, audioLanguage, subtitleLanguage } = params;
+  const {
+    job,
+    relativeFilePath,
+    mediaDuration,
+    mediaId,
+    audioLanguage,
+    subtitleLanguage,
+    audioWindows,
+  } = params;
   const isCancelled = () => job.cancelled;
 
   try {
@@ -185,11 +332,50 @@ async function runJob(params: RunParams): Promise<void> {
     const detectedLanguage =
       transcript.language || (audioLanguage !== 'auto' ? audioLanguage : 'id');
 
-    const cleaned: WhisperSegment[] = cleanWhisperSegments(transcript.segments || []);
+    const hallucination = hallucinationConfig();
+    const cleanReport = cleanWhisperSegmentsWithReport(transcript.segments || [], hallucination);
+    const cleaned: WhisperSegment[] = cleanReport.kept;
     const rawSegments = buildRawSegments(cleaned);
     const lowConfidence = cleaned.length === 0 && duration <= 0;
     const options = subtitleOptions(duration, lowConfidence);
-    const rule = buildSubtitles(cleaned, options);
+    const rule = buildSubtitles(cleaned, options, hallucination);
+
+    // Cues the hallucination filter removed, placed on the timeline (only those
+    // inside used audio are restorable) so the review can explain + restore them.
+    const droppedCues = droppedToTimelineCues(cleanReport.dropped, audioWindows, options);
+
+    const windowsPayload = (audioWindows || []).map((window) => ({
+      source_start: window.sourceStart,
+      source_end: window.sourceEnd,
+      timeline_start: window.timelineStart,
+    }));
+
+    // Map source cues to timeline time (only used windows), then build the
+    // result object shared by every code path.
+    const finalize = (
+      cues: SubtitleCue[],
+      fields: {
+        source: 'gemini' | 'fallback';
+        fallbackReason: string | null;
+        translated: boolean;
+        fallbackCategory?: string | null;
+      },
+    ) => {
+      const clamped = clampCues(cues, duration);
+      const mapped = mapResultToTimeline(clamped, audioWindows);
+      return {
+        cues: mapped.cues,
+        dropped_cues: droppedCues,
+        timeline_mapped: mapped.timelineMapped,
+        audio_windows: windowsPayload,
+        source: fields.source,
+        fallback_reason: fields.fallbackReason,
+        fallback_category: fields.fallbackCategory ?? null,
+        translated: fields.translated,
+        ...baseResult,
+        low_confidence_count: countLowConfidence(mapped.cues),
+      };
+    };
 
     updateSubtitleJob(job.id, { status: 'refining', progress: 70, stage: 'Merapikan subtitle' });
 
@@ -219,14 +405,11 @@ async function runJob(params: RunParams): Promise<void> {
         status: 'done',
         progress: 100,
         stage: 'Selesai',
-        result: {
-          cues: clampCues(rule.cues, duration),
+        result: finalize(rule.cues, {
           source: 'fallback',
-          fallback_reason: 'Tidak ada vokal terdeteksi; hanya penanda instrumen.',
+          fallbackReason: 'Tidak ada vokal terdeteksi; hanya penanda instrumen.',
           translated: false,
-          ...baseResult,
-          low_confidence_count: countLowConfidence(rule.cues),
-        },
+        }),
       });
       return;
     }
@@ -245,14 +428,11 @@ async function runJob(params: RunParams): Promise<void> {
         status: 'done',
         progress: 100,
         stage: 'Selesai',
-        result: {
-          cues: clampCues(rule.cues, duration),
+        result: finalize(rule.cues, {
           source: 'fallback',
-          fallback_reason: 'Gemini tidak dikonfigurasi; memakai pemecahan aturan Whisper.',
+          fallbackReason: 'Gemini tidak dikonfigurasi; memakai pemecahan aturan Whisper.',
           translated: false,
-          ...baseResult,
-          low_confidence_count: countLowConfidence(rule.cues),
-        },
+        }),
       });
       return;
     }
@@ -306,10 +486,9 @@ async function runJob(params: RunParams): Promise<void> {
           status: 'done',
           progress: 100,
           stage: 'Selesai',
-          result: {
-            cues: clampCues(rule.cues, duration),
+          result: finalize(rule.cues, {
             source: 'fallback',
-            fallback_reason:
+            fallbackReason:
               validation.reason === 'new_words'
                 ? 'Hasil Gemini memuat kata baru di luar transkrip; memakai transkrip Whisper.'
                 : validation.reason === 'excessive_changes'
@@ -318,9 +497,7 @@ async function runJob(params: RunParams): Promise<void> {
                     ? 'Hasil terjemahan Gemini tidak cocok jumlah/waktu baris; memakai transkrip Whisper.'
                     : 'Hasil Gemini tidak valid; memakai transkrip Whisper.',
             translated: false,
-            ...baseResult,
-            low_confidence_count: countLowConfidence(rule.cues),
-          },
+          }),
         });
         return;
       }
@@ -342,29 +519,25 @@ async function runJob(params: RunParams): Promise<void> {
         status: 'done',
         progress: 100,
         stage: 'Selesai',
-        result: {
-          cues: clampCues(merged, duration),
+        result: finalize(merged, {
           source: 'gemini',
-          fallback_reason: null,
+          fallbackReason: null,
           translated: wantsTranslation,
-          ...baseResult,
-          low_confidence_count: countLowConfidence(merged),
-        },
+        }),
       });
     } catch (err: any) {
       if (isCancelled()) return;
+      const failure = describeGeminiFailure(err);
       updateSubtitleJob(job.id, {
         status: 'done',
         progress: 100,
         stage: 'Selesai',
-        result: {
-          cues: clampCues(rule.cues, duration),
+        result: finalize(rule.cues, {
           source: 'fallback',
-          fallback_reason: `Gemini gagal (${err?.message || 'error'}); memakai pemecahan aturan Whisper.`,
+          fallbackReason: `Gemini gagal (${failure.message}); memakai pemecahan aturan Whisper.`,
+          fallbackCategory: failure.category,
           translated: false,
-          ...baseResult,
-          low_confidence_count: countLowConfidence(rule.cues),
-        },
+        }),
       });
     }
   } catch (err: any) {
@@ -423,6 +596,15 @@ export async function startAutoSubtitleHandler(request: FastifyRequest, reply: F
     );
   }
 
+  // Optional timeline windows: cues are filtered/clamped/duplicated to only the
+  // parts of the song still used, and returned in TIMELINE time for review.
+  let audioWindows: AudioWindow[] | null = null;
+  const rawWindows = body.audioWindows ?? body.audio_windows;
+  if (rawWindows !== undefined && rawWindows !== null && rawWindows !== '') {
+    const validated = validateAudioWindows(rawWindows, duration);
+    audioWindows = validated.windows;
+  }
+
   const job = createSubtitleJob({ projectId, userId: request.user!.userId });
   updateSubtitleJob(job.id, { status: 'queued', progress: 5, stage: 'Menunggu antrean' });
 
@@ -440,6 +622,7 @@ export async function startAutoSubtitleHandler(request: FastifyRequest, reply: F
       mediaId: media.media_id,
       audioLanguage,
       subtitleLanguage,
+      audioWindows,
     });
   })();
 

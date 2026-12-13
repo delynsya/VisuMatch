@@ -128,9 +128,10 @@ export class AIClient {
       const { status, data } = err.response;
       const errorCode = data?.error?.code || 'AI_SERVICE_ERROR';
       const errorMessage = data?.error?.message || 'Error occurred in AI service';
-      throw new AppError(status, errorCode, errorMessage);
+      const category = data?.error?.category || undefined;
+      throw new AppError(status, errorCode, errorMessage, category);
     }
-    throw new AppError(502, 'AI_SERVICE_UNAVAILABLE', err.message || 'Cannot reach AI service');
+    throw new AppError(502, 'AI_SERVICE_UNAVAILABLE', err.message || 'Cannot reach AI service', 'network');
   }
 
   async transcribe(filePath: string, language: string): Promise<TranscribeResponse> {
@@ -318,6 +319,10 @@ export class AIClient {
    * Ask Gemini to clean up Whisper transcript into subtitle lines. Throws on
    * failure so the caller can fall back to the deterministic splitter. A
    * missing key is treated as "not available" by the caller.
+   *
+   * One retry is attempted for transient failures (slow response / network /
+   * generic provider error). Quota, model-not-found and invalid-key failures
+   * are not retried because they will not succeed on a second attempt.
    */
   async refineSubtitles(
     payload: SubtitleRefineRequest,
@@ -328,12 +333,50 @@ export class AIClient {
     if (llmApiKey) {
       headers['X-LLM-Api-Key'] = llmApiKey;
     }
-    const res = await this.client.post<SubtitleRefineResponse>('/v1/subtitle/refine', payload, {
-      headers,
-      timeout: 60000,
-      signal: options.signal,
-    });
-    return res.data;
+
+    const transientCodes = new Set([
+      'AI_SERVICE_UNAVAILABLE',
+      'SUBTITLE_REFINE_FAILED',
+      'LLM_UNAVAILABLE',
+      'AI_SERVICE_ERROR',
+    ]);
+    const transientCategories = new Set(['network', 'slow_response', 'api_error']);
+    const maxAttempts = 2;
+    let lastError: unknown;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const res = await this.client.post<SubtitleRefineResponse>('/v1/subtitle/refine', payload, {
+          headers,
+          timeout: 60000,
+          signal: options.signal,
+        });
+        return res.data;
+      } catch (err: any) {
+        lastError = err;
+        if (options.signal?.aborted) break;
+        const status = err?.response?.status;
+        const code = String(err?.response?.data?.error?.code || '');
+        const category = String(err?.response?.data?.error?.category || '');
+        const isTransient =
+          status === 502 ||
+          status === 504 ||
+          err?.code === 'ECONNREFUSED' ||
+          err?.code === 'ETIMEDOUT' ||
+          transientCodes.has(code) ||
+          transientCategories.has(category);
+        const isPermanent =
+          code === 'INVALID_LLM_KEY' ||
+          code === 'LLM_MODEL_NOT_FOUND' ||
+          category === 'quota' ||
+          category === 'model_not_found' ||
+          category === 'invalid_key';
+        if (attempt >= maxAttempts || isPermanent || !isTransient) break;
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      }
+    }
+
+    this.handleError(lastError);
   }
 
   async normalizeQuery(query: string, language = 'id', llmApiKey?: string): Promise<NormalizeQueryResponse> {

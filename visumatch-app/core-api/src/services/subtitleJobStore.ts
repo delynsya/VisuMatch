@@ -25,6 +25,8 @@ export interface SubtitleJobResult {
   cues: SubtitleCue[];
   source: 'gemini' | 'fallback';
   fallback_reason: string | null;
+  /** Machine-readable reason for a Gemini fallback (quota, network, ...). */
+  fallback_category?: string | null;
   translated: boolean;
   language: string | null;
   language_probability?: number | null;
@@ -33,6 +35,17 @@ export interface SubtitleJobResult {
   raw_segments?: SubtitleRawSegment[];
   /** Count of kept cues flagged as low confidence. */
   low_confidence_count?: number;
+  /** Cues removed as hallucinations, already placed on the timeline. */
+  dropped_cues?: {
+    start: number;
+    end: number;
+    text: string;
+    reason: string;
+  }[];
+  /** True when cue times are timeline time (mapped through audio windows). */
+  timeline_mapped?: boolean;
+  /** The audio windows the cues were mapped through. */
+  audio_windows?: { source_start: number; source_end: number; timeline_start: number }[];
 }
 
 export interface SubtitleJob {

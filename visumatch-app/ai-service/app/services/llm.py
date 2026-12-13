@@ -140,7 +140,8 @@ class GeminiLLMService(BaseLLMService):
                 model,
             )
             raise LLMUnavailableException(
-                f"Gemini API call timed out after {timeout:.0f}s (category=slow_response)"
+                f"Gemini API call timed out after {timeout:.0f}s (category=slow_response)",
+                category="slow_response",
             )
         except genai_errors.APIError as e:
             code = getattr(e, "code", None)
@@ -171,7 +172,8 @@ class GeminiLLMService(BaseLLMService):
                     model,
                 )
                 raise LLMUnavailableException(
-                    f"Gemini API quota/rate limit (code={code}): {' '.join(message.split())[:200]}"
+                    f"Gemini API quota/rate limit (code={code}): {' '.join(message.split())[:200]}",
+                    category="quota",
                 )
             # Check for invalid key errors (401 or specific message)
             if code in (401, 403):
@@ -184,7 +186,7 @@ class GeminiLLMService(BaseLLMService):
                 status_text,
                 model,
             )
-            raise LLMUnavailableException(f"Gemini API error: {message}")
+            raise LLMUnavailableException(f"Gemini API error: {message}", category="api_error")
         except Exception as e:
             error_msg = str(e).lower()
             name = type(e).__name__
@@ -208,7 +210,8 @@ class GeminiLLMService(BaseLLMService):
                     "LLM request category=network error=%s model=%s", name, model
                 )
                 raise LLMUnavailableException(
-                    f"Gemini network error ({name}): {' '.join(str(e).split())[:200]}"
+                    f"Gemini network error ({name}): {' '.join(str(e).split())[:200]}",
+                    category="network",
                 )
             if "not found" in error_msg or "not_found" in error_msg:
                 raise LLMModelNotFoundException(model, " ".join(str(e).split())[:200])
@@ -217,7 +220,7 @@ class GeminiLLMService(BaseLLMService):
             logger.warning(
                 "LLM request category=unexpected error=%s model=%s", name, model
             )
-            raise LLMUnavailableException(f"Unexpected LLM error: {str(e)}")
+            raise LLMUnavailableException(f"Unexpected LLM error: {str(e)}", category="api_error")
 
     async def _generate_content_full(
         self, api_key: str, prompt: str, timeout: Optional[float] = None
@@ -252,9 +255,9 @@ class GeminiLLMService(BaseLLMService):
                 raise LLMModelNotFoundException(model, " ".join(message.split())[:200])
             if code in (401, 403):
                 raise InvalidLLMKeyException(f"Invalid Gemini API Key: {message}")
-            raise LLMUnavailableException(f"Gemini API error: {message}")
+            raise LLMUnavailableException(f"Gemini API error: {message}", category="api_error")
         except Exception as e:
-            raise LLMUnavailableException(f"Unexpected LLM error: {str(e)}")
+            raise LLMUnavailableException(f"Unexpected LLM error: {str(e)}", category="api_error")
 
         # Blocked prompt?
         feedback = getattr(response, "prompt_feedback", None)

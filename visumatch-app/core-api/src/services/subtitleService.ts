@@ -96,12 +96,92 @@ const HALLUCINATION_PATTERNS: RegExp[] = [
   /^(instrumental|musik|music) (only|instrumental)/i,
 ];
 
+/**
+ * Closing / call-to-action phrases Whisper commonly hallucinates over
+ * instrumental parts. These are only dropped when the segment itself looks like
+ * non-speech, so a real lyric that happens to contain the same words survives.
+ */
+const CLOSING_PHRASE_PATTERNS: RegExp[] = [
+  /^(please\s+)?(jangan lupa )?(like|share|subscribe|subrek|subcribe)\b/i,
+  /^(like|share|subscribe)[\s,]+(and|&)[\s,]+(share|subscribe)/i,
+  /^(terima kasih|thanks?|thank you)\b.*(menonton|mendengarkan|watch|tonton)/i,
+  /^(terima kasih|thanks?|thank you)[.!… ]*$/i,
+  /^(sampai jumpa|see you|bye)\b/i,
+  /^(selamat datang di|welcome to|welcome back to)\b/i,
+  /^(semoga (bermanfaat|menghibur)|hope you (enjoy|liked))/i,
+];
+
+/** Pure junk that is always dropped regardless of confidence. */
+const ALWAYS_DROP_PATTERNS: RegExp[] = [
+  /^(instrumental|musik|music) (only|instrumental)/i,
+  /^(this is|it's) (a |an )?(music|song)/i,
+];
+
+const JUNK_EXACT = new Set([
+  '',
+  '...',
+  '…',
+  '♪',
+  'musik',
+  'music',
+  '[musik]',
+  '[music]',
+  '(musik)',
+  '(music)',
+]);
+
+export interface HallucinationConfig {
+  /** Extra multi-word closing/CTA phrases (lowercase). */
+  closingPhrases: string[];
+  /** Single-word CTAs dropped only when the segment looks like non-speech. */
+  singleWordCtas: string[];
+  /** no_speech_prob at or above this is treated as non-speech. */
+  noSpeechThreshold: number;
+  /** avg_logprob at or below this is treated as low confidence. */
+  avgLogprobThreshold: number;
+}
+
+export const DEFAULT_HALLUCINATION_CONFIG: HallucinationConfig = {
+  closingPhrases: [],
+  singleWordCtas: ['like', 'share', 'subscribe', 'subrek', 'subcribe'],
+  noSpeechThreshold: 0.6,
+  avgLogprobThreshold: -0.8,
+};
+
 function collapseWhitespace(value: string): string {
   return String(value || '').replace(/\s+/g, ' ').trim();
 }
 
 function wordTokens(value: string): string[] {
   return (collapseWhitespace(value).toLowerCase().match(/[\p{L}\p{N}]+/gu) || []) as string[];
+}
+
+/** True when the segment carries no usable confidence metadata at all. */
+function hasConfidenceMetadata(segment: WhisperSegment): boolean {
+  return (
+    segment.lowConfidence === true ||
+    Number.isFinite(Number(segment.avg_logprob)) ||
+    Number.isFinite(Number(segment.no_speech_prob))
+  );
+}
+
+/**
+ * A segment is "non-speech" when Whisper itself is unsure: low average
+ * log-probability, a high no-speech probability, a very high compression ratio
+ * (repetition), or an explicit low-confidence flag.
+ */
+export function looksLikeNonSpeech(
+  segment: WhisperSegment,
+  config: HallucinationConfig = DEFAULT_HALLUCINATION_CONFIG,
+): boolean {
+  if (segment.lowConfidence === true) return true;
+  const avgLogprob = Number(segment.avg_logprob);
+  const noSpeech = Number(segment.no_speech_prob);
+  const compression = Number(segment.compression_ratio);
+  if (Number.isFinite(avgLogprob) && avgLogprob <= config.avgLogprobThreshold) return true;
+  if (Number.isFinite(noSpeech) && noSpeech >= config.noSpeechThreshold) return true;
+  if (Number.isFinite(compression) && compression >= 2.4) return true;
+  return false;
 }
 
 export function isHallucination(text: string): boolean {
@@ -117,10 +197,84 @@ export function isHallucination(text: string): boolean {
   return false;
 }
 
+export interface HallucinationVerdict {
+  drop: boolean;
+  /** Why it was dropped, for the review screen (Indonesian, user-facing). */
+  reason?: 'cta_non_speech' | 'single_word_cta' | 'junk' | 'repeat_loop';
+}
+
+/**
+ * Decide whether a segment is a hallucination. Closing/CTA phrases and
+ * single-word CTAs are only dropped when the segment looks like non-speech (or,
+ * for multi-word CTAs, when Whisper supplied no confidence metadata at all).
+ * Junk (empty, no letters, repeated words) is always dropped. Legitimate lyrics
+ * are never removed.
+ */
+export function classifyHallucination(
+  text: string,
+  segment: WhisperSegment = { start: 0, end: 0, text },
+  config: HallucinationConfig = DEFAULT_HALLUCINATION_CONFIG,
+): HallucinationVerdict {
+  const normalized = collapseWhitespace(text);
+  const lowered = normalized.toLowerCase();
+  if (!normalized || !/[\p{L}\p{N}]/u.test(normalized)) {
+    return { drop: true, reason: 'junk' };
+  }
+  if (JUNK_EXACT.has(lowered)) {
+    return { drop: true, reason: 'junk' };
+  }
+  if (ALWAYS_DROP_PATTERNS.some((pattern) => pattern.test(normalized))) {
+    return { drop: true, reason: 'junk' };
+  }
+  // Repetition/duplicate-word junk (e.g. "la la la la").
+  const words = wordTokens(normalized);
+  if (words.length >= 3 && new Set(words).size === 1) return { drop: true, reason: 'junk' };
+  if (words.length >= 4 && new Set(words).size / words.length < 0.35) {
+    return { drop: true, reason: 'junk' };
+  }
+
+  const nonSpeech = looksLikeNonSpeech(segment, config);
+
+  // Single-word CTAs are checked before the closing patterns so "like" is only
+  // dropped with explicit non-speech evidence, never as a generic closing line.
+  if (words.length === 1 && config.singleWordCtas.includes(words[0])) {
+    if (nonSpeech) return { drop: true, reason: 'single_word_cta' };
+    return { drop: false };
+  }
+
+  // Multi-word closing / CTA phrases.
+  const isClosing =
+    CLOSING_PHRASE_PATTERNS.some((pattern) => pattern.test(normalized)) ||
+    config.closingPhrases.some((phrase) => phrase && lowered.includes(phrase));
+  if (isClosing) {
+    // Drop only when the segment looks like non-speech; if Whisper gave no
+    // confidence metadata at all we fall back to the legacy behaviour.
+    if (nonSpeech || !hasConfidenceMetadata(segment)) {
+      return { drop: true, reason: 'cta_non_speech' };
+    }
+    return { drop: false };
+  }
+
+  return { drop: false };
+}
+
 // Two identical lines this close in time (seconds) are treated as a Whisper
 // loop and collapsed. The same line recurring after a larger gap is kept as a
 // legitimate refrain/chorus.
 const LOOP_MAX_GAP_SEC = 2;
+
+export interface DroppedSegment {
+  start: number;
+  end: number;
+  text: string;
+  reason: NonNullable<HallucinationVerdict['reason']>;
+}
+
+export interface CleanWhisperReport {
+  kept: WhisperSegment[];
+  /** Segments removed as likely hallucinations, for review + restore. */
+  dropped: DroppedSegment[];
+}
 
 /**
  * Drop empty/hallucinated segments and back-to-back repeats (Whisper loops),
@@ -132,29 +286,32 @@ const LOOP_MAX_GAP_SEC = 2;
  * confidence metadata at all. A high-confidence repeat after a real gap (chorus)
  * is always preserved.
  */
-export function cleanWhisperSegments(segments: WhisperSegment[]): WhisperSegment[] {
-  const cleaned: WhisperSegment[] = [];
+export function cleanWhisperSegmentsWithReport(
+  segments: WhisperSegment[],
+  config: HallucinationConfig = DEFAULT_HALLUCINATION_CONFIG,
+): CleanWhisperReport {
+  const kept: WhisperSegment[] = [];
+  const dropped: DroppedSegment[] = [];
   let previousKey = '';
   let previousEnd = Number.NEGATIVE_INFINITY;
   for (const segment of segments || []) {
     const text = collapseWhitespace(segment?.text);
-    if (!text || isHallucination(text)) continue;
+    if (!text) continue;
     const start = Number(segment.start);
     const end = Number(segment.end);
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
 
+    const verdict = classifyHallucination(text, segment, config);
+    if (verdict.drop) {
+      dropped.push({ start, end, text, reason: verdict.reason || 'junk' });
+      continue;
+    }
+
     const avgLogprob = Number(segment.avg_logprob);
     const noSpeech = Number(segment.no_speech_prob);
     const compression = Number(segment.compression_ratio);
-    const hasConfidence =
-      segment.lowConfidence === true ||
-      Number.isFinite(avgLogprob) ||
-      Number.isFinite(noSpeech);
-    const lowConfidence =
-      segment.lowConfidence === true ||
-      (Number.isFinite(avgLogprob) && avgLogprob < -0.8) ||
-      (Number.isFinite(noSpeech) && noSpeech >= 0.6) ||
-      (Number.isFinite(compression) && compression >= 2.4);
+    const hasConfidence = hasConfidenceMetadata(segment);
+    const lowConfidence = looksLikeNonSpeech(segment, config);
 
     const key = text.toLowerCase();
     const isNearPrevious = start - previousEnd <= LOOP_MAX_GAP_SEC;
@@ -163,10 +320,13 @@ export function cleanWhisperSegments(segments: WhisperSegment[]): WhisperSegment
     // Advance the time cursor to this segment so a continuous loop stays
     // collapsed, even across several dropped repeats.
     previousEnd = end;
-    if (isLoop) continue;
+    if (isLoop) {
+      dropped.push({ start, end, text, reason: 'repeat_loop' });
+      continue;
+    }
     previousKey = key;
 
-    cleaned.push({
+    kept.push({
       start,
       end,
       text,
@@ -192,7 +352,14 @@ export function cleanWhisperSegments(segments: WhisperSegment[]): WhisperSegment
         : undefined,
     });
   }
-  return cleaned.sort((a, b) => a.start - b.start);
+  return { kept: kept.sort((a, b) => a.start - b.start), dropped };
+}
+
+export function cleanWhisperSegments(
+  segments: WhisperSegment[],
+  config: HallucinationConfig = DEFAULT_HALLUCINATION_CONFIG,
+): WhisperSegment[] {
+  return cleanWhisperSegmentsWithReport(segments, config).kept;
 }
 
 /**
@@ -459,8 +626,9 @@ export interface BuildSubtitleResult {
 export function buildSubtitles(
   segments: WhisperSegment[],
   options: SubtitleOptions,
+  config: HallucinationConfig = DEFAULT_HALLUCINATION_CONFIG,
 ): BuildSubtitleResult {
-  const cleaned = cleanWhisperSegments(segments);
+  const cleaned = cleanWhisperSegments(segments, config);
   const lyricCues = buildLyricCues(cleaned, options);
 
   if (lyricCues.length === 0) {

@@ -8,11 +8,15 @@ class ServiceException(HTTPException):
         status_code: int,
         code: str,
         message: str,
-        headers: Optional[dict] = None
+        headers: Optional[dict] = None,
+        category: Optional[str] = None,
     ):
+        detail = {"code": code, "message": message}
+        if category:
+            detail["category"] = category
         super().__init__(
             status_code=status_code,
-            detail={"error": {"code": code, "message": message}},
+            detail={"error": detail},
             headers=headers
         )
 
@@ -31,7 +35,8 @@ class InvalidLLMKeyException(ServiceException):
         super().__init__(
             status_code=status.HTTP_401_UNAUTHORIZED,
             code="INVALID_LLM_KEY",
-            message=message
+            message=message,
+            category="invalid_key",
         )
 
 
@@ -73,11 +78,16 @@ class ModelNotLoadedException(ServiceException):
 
 
 class LLMUnavailableException(ServiceException):
-    def __init__(self, message: str = "LLM provider is currently unavailable or timed out"):
+    def __init__(
+        self,
+        message: str = "LLM provider is currently unavailable or timed out",
+        category: str = "api_error",
+    ):
         super().__init__(
             status_code=status.HTTP_502_BAD_GATEWAY,
             code="LLM_UNAVAILABLE",
-            message=message
+            message=message,
+            category=category,
         )
 
 
@@ -92,5 +102,6 @@ class LLMModelNotFoundException(ServiceException):
         super().__init__(
             status_code=status.HTTP_502_BAD_GATEWAY,
             code="LLM_MODEL_NOT_FOUND",
-            message=message
+            message=message,
+            category="model_not_found",
         )

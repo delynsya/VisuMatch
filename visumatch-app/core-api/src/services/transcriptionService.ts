@@ -146,9 +146,7 @@ function pruneCache(): void {
 function diskCachePath(cacheKey: string, userId: number, projectId: number | null): string {
   const fileName = `${crypto.createHash('sha256').update(cacheKey).digest('hex')}.json`;
   return path.join(
-    config.storageRoot,
-    DISK_CACHE_DIR,
-    String(userId),
+    transcriptionCacheUserDir(userId),
     projectId === null ? 'na' : String(projectId),
     fileName,
   );
@@ -201,18 +199,28 @@ async function writeDiskCache(
   }
 }
 
+/** Directory that holds every cached transcript for one user. */
+export function transcriptionCacheUserDir(userId: number): string {
+  return path.join(config.storageRoot, DISK_CACHE_DIR, String(userId));
+}
+
+/** Directory that holds cached transcripts for one project owned by a user. */
+export function transcriptionCacheProjectDir(userId: number, projectId: number): string {
+  return path.join(config.storageRoot, DISK_CACHE_DIR, String(userId), String(projectId));
+}
+
 /** Remove every cached transcript for one project owned by `userId`. */
 export async function removeTranscriptionCacheForProject(
   userId: number,
   projectId: number,
 ): Promise<void> {
-  const dir = path.join(config.storageRoot, DISK_CACHE_DIR, String(userId), String(projectId));
+  const dir = transcriptionCacheProjectDir(userId, projectId);
   await fsp.rm(dir, { recursive: true, force: true }).catch(() => undefined);
 }
 
 /** Remove every cached transcript for one user (account deletion). */
 export async function removeTranscriptionCacheForUser(userId: number): Promise<void> {
-  const dir = path.join(config.storageRoot, DISK_CACHE_DIR, String(userId));
+  const dir = transcriptionCacheUserDir(userId);
   await fsp.rm(dir, { recursive: true, force: true }).catch(() => undefined);
 }
 

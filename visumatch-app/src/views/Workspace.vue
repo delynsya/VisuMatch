@@ -1146,17 +1146,31 @@ const closeAutoSubtitle = () => {
 // the source audio, so map them through the A-Roll audio clip position/trim
 // before placing them on the timeline (preview and ASS export both read the
 // resulting timeline start/end, so they stay consistent).
-const handleApplySubtitles = ({ cues, shiftSeconds = 0 } = {}) => {
+const handleApplySubtitles = ({ cues, shiftSeconds = 0, timelineMapped = false } = {}) => {
   const list = Array.isArray(cues) ? cues : []
   if (!list.length) return
-  const mainAudio =
-    audioClips.value.find((clip) => clip.mediaId === arollMedia.value?.media_id) ||
-    audioClips.value[0] ||
-    null
-  const placed = prepareCuesForTimeline(list, {
-    audioClip: mainAudio,
-    shiftSeconds: Number(shiftSeconds) || 0,
-  })
+  // When the backend already mapped cues through the used audio windows, the
+  // times are timeline time — do not map again. Legacy responses are mapped
+  // through the main audio clip as before.
+  const shift = Number(shiftSeconds) || 0
+  const placed = timelineMapped
+    ? list.map((cue) => {
+        const start = Math.max(0, Number(cue.start) + shift)
+        const end = Math.max(start, Number(cue.end) + shift)
+        return {
+          start,
+          end,
+          text: String(cue.text || ''),
+          type: cue.type === 'instrument' ? 'instrument' : 'lyric',
+        }
+      })
+    : prepareCuesForTimeline(list, {
+        audioClip:
+          audioClips.value.find((clip) => clip.mediaId === arollMedia.value?.media_id) ||
+          audioClips.value[0] ||
+          null,
+        shiftSeconds: shift,
+      })
   let added = 0
   for (const cue of placed) {
     const start = clamp(cue.start, 0, Math.max(0, maxTimelineDuration.value - 0.3))
@@ -2514,6 +2528,7 @@ onUnmounted(() => {
       :open="isAutoSubtitleOpen"
       :project-id="projectId"
       :song-duration="Math.max(1, Number(arollMedia?.duration) || 0)"
+      :audio-windows="generateAudioWindows"
       @close="closeAutoSubtitle"
       @apply="handleApplySubtitles"
     />

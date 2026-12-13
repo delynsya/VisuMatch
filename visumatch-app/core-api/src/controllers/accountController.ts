@@ -657,7 +657,7 @@ export async function cancelSubscriptionHandler(request: FastifyRequest, reply: 
 // Hapus akun
 // ==========================================
 
-async function removeProjectArtifacts(
+export async function removeProjectArtifacts(
   projectIds: number[],
   userId: number,
   logger: FastifyRequest['log'],

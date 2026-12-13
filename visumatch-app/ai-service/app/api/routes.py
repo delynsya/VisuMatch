@@ -140,7 +140,10 @@ async def refine_subtitles_endpoint(
             fallback_reason=None,
             lines=result["lines"],
         )
-    except InvalidLLMKeyException:
+    except ServiceException:
+        # Preserve the precise reason (quota / network / slow_response /
+        # model_not_found / invalid_key) instead of flattening it into a
+        # generic 502, so core-api and the UI can explain the fallback.
         raise
     except Exception as exc:
         logger.warning("subtitle refine failed: %s", _short_error_message(exc))
@@ -148,6 +151,7 @@ async def refine_subtitles_endpoint(
             status_code=502,
             code="SUBTITLE_REFINE_FAILED",
             message="Subtitle refinement is temporarily unavailable",
+            category="api_error",
         )
 
 

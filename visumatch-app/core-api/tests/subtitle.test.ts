@@ -23,6 +23,12 @@ const mockConfig = vi.hoisted(() => ({
   subtitleMusicText: '♪ Musik ♪',
   subtitleMaxAudioDurationSec: 1800,
   subtitleMaxLinesTotal: 500,
+  subtitleHallucinationPhrases: [] as string[],
+  subtitleSingleWordCtas: ['like', 'share', 'subscribe', 'subrek', 'subcribe'],
+  subtitleNoSpeechThreshold: 0.6,
+  subtitleAvgLogprobThreshold: -0.8,
+  subtitleMaxTokenChangeRatio: 0.35,
+  audioWindowsMaxCount: 50,
   brollTranscribeTimeoutMinMs: 180000,
   brollTranscribeTimeoutFactor: 8,
   transcribeCacheTtlMs: 86400000,
@@ -51,7 +57,9 @@ vi.mock('../src/services/pipelineService.js', () => ({
 import {
   buildSubtitles,
   buildLyricCues,
+  classifyHallucination,
   cleanWhisperSegments,
+  cleanWhisperSegmentsWithReport,
   DEFAULT_SUBTITLE_OPTIONS,
   isFaithfulToSource,
   isHallucination,
@@ -73,6 +81,7 @@ import { clearTranscriptionCache } from '../src/services/transcriptionService.js
 import {
   startAutoSubtitleHandler,
   getAutoSubtitleHandler,
+  describeGeminiFailure,
 } from '../src/controllers/subtitleController.js';
 import { AppError } from '../src/utils/errors.js';
 
@@ -138,6 +147,104 @@ describe('Whisper cleanup (hallucination / repetition)', () => {
       { start: 14.2, end: 18, text: 'chorus line alpha', avg_logprob: -0.2, no_speech_prob: 0.05 },
     ]);
     expect(cleaned).toHaveLength(2);
+  });
+});
+
+describe('Hallucination gating for closing/CTA phrases', () => {
+  const config = {
+    closingPhrases: [],
+    singleWordCtas: ['like', 'share', 'subscribe'],
+    noSpeechThreshold: 0.6,
+    avgLogprobThreshold: -0.8,
+  };
+
+  it('drops a CTA phrase only when the segment looks like non-speech', () => {
+    const verdict = classifyHallucination(
+      'like and subscribe',
+      { start: 0, end: 2, text: 'like and subscribe', avg_logprob: -1.4, no_speech_prob: 0.9 },
+      config,
+    );
+    expect(verdict.drop).toBe(true);
+    expect(verdict.reason).toBe('cta_non_speech');
+  });
+
+  it('keeps the same CTA phrase when it is high-confidence speech', () => {
+    const verdict = classifyHallucination(
+      'like and subscribe',
+      { start: 0, end: 2, text: 'like and subscribe', avg_logprob: -0.2, no_speech_prob: 0.05 },
+      config,
+    );
+    expect(verdict.drop).toBe(false);
+  });
+
+  it('never drops a legitimate one-word lyric without non-speech evidence', () => {
+    // "like" alone is a valid lyric; it must survive when confidence is normal.
+    const kept = classifyHallucination(
+      'like',
+      { start: 0, end: 1, text: 'like', avg_logprob: -0.3, no_speech_prob: 0.1 },
+      config,
+    );
+    expect(kept.drop).toBe(false);
+
+    const dropped = classifyHallucination(
+      'like',
+      { start: 0, end: 1, text: 'like', avg_logprob: -1.5, no_speech_prob: 0.95 },
+      config,
+    );
+    expect(dropped.drop).toBe(true);
+    expect(dropped.reason).toBe('single_word_cta');
+  });
+
+  it('always drops junk regardless of confidence', () => {
+    expect(classifyHallucination('[music]').drop).toBe(true);
+    expect(classifyHallucination('♪').drop).toBe(true);
+    expect(classifyHallucination('la la la la').drop).toBe(true);
+  });
+
+  it('reports dropped segments (with reason) for the review screen', () => {
+    const report = cleanWhisperSegmentsWithReport(
+      [
+        { start: 0, end: 2, text: 'like and subscribe', avg_logprob: -1.5, no_speech_prob: 0.9 },
+        { start: 2, end: 6, text: 'real lyric line', avg_logprob: -0.2, no_speech_prob: 0.05 },
+      ],
+      config,
+    );
+    expect(report.kept.map((s) => s.text)).toEqual(['real lyric line']);
+    expect(report.dropped).toHaveLength(1);
+    expect(report.dropped[0].reason).toBe('cta_non_speech');
+  });
+
+  it('uses configured extra closing phrases', () => {
+    const verdict = classifyHallucination(
+      'terima kasih telah menonton',
+      { start: 0, end: 2, text: 'terima kasih telah menonton', avg_logprob: -1.2, no_speech_prob: 0.8 },
+      { ...config, closingPhrases: ['terima kasih telah menonton'] },
+    );
+    expect(verdict.drop).toBe(true);
+  });
+});
+
+describe('describeGeminiFailure', () => {
+  it('maps quota, network, slow_response, model_not_found and api_error', () => {
+    expect(
+      describeGeminiFailure({ code: 'LLM_UNAVAILABLE', category: 'quota', message: 'quota exceeded' })
+        .category,
+    ).toBe('quota');
+    expect(
+      describeGeminiFailure({ code: 'AI_SERVICE_UNAVAILABLE', message: 'ECONNREFUSED' }).category,
+    ).toBe('network');
+    expect(
+      describeGeminiFailure({ message: 'Gemini API call timed out after 45s' }).category,
+    ).toBe('slow_response');
+    expect(
+      describeGeminiFailure({ code: 'LLM_MODEL_NOT_FOUND', message: 'model not found' }).category,
+    ).toBe('model_not_found');
+    expect(describeGeminiFailure({ message: 'something odd happened' }).category).toBe('api_error');
+  });
+
+  it('produces a human-readable Indonesian reason', () => {
+    const result = describeGeminiFailure({ category: 'quota', message: 'rate limit' });
+    expect(result.message).toContain('kuota');
   });
 });
 
@@ -569,5 +676,113 @@ describe('Auto subtitle controller', () => {
     const job = await waitForJob(1, 7, (reply.body as any).job_id);
     expect(job.result?.source).toBe('gemini');
     expect(job.result?.translated).toBe(true);
+  });
+
+  it('returns review cues in timeline time and drops audio outside the used windows', async () => {
+    // Intro 0-10 is trimmed away; only source 10-30 is used, placed at 0.
+    mocks.mediaFindFirst.mockResolvedValue({
+      media_id: 1,
+      file_path: 'audio/song.mp3',
+      duration: 30,
+    });
+    mocks.getLlmApiKey.mockResolvedValue(undefined);
+    mocks.getTranscribeJob.mockResolvedValue({
+      job_id: 'job-1',
+      status: 'done',
+      stage: 'Selesai',
+      progress: 100,
+      eta_seconds: 0,
+      error: null,
+      result: {
+        duration: 30,
+        language: 'en',
+        segments: [
+          { start: 0, end: 5, text: 'intro line' },
+          { start: 12, end: 16, text: 'middle line' },
+        ],
+      },
+    });
+
+    const reply = fakeReply();
+    await startAutoSubtitleHandler(
+      {
+        params: { id: '1' },
+        user: { userId: 7 },
+        body: {
+          audioWindows: [{ sourceStart: 10, sourceEnd: 30, timelineStart: 0 }],
+        },
+      } as any,
+      reply,
+    );
+    const job = await waitForJob(1, 7, (reply.body as any).job_id);
+
+    expect(job.result?.timeline_mapped).toBe(true);
+    const texts = (job.result?.cues || []).map((cue) => cue.text);
+    expect(texts).toContain('middle line');
+    expect(texts).not.toContain('intro line');
+    // Source 12-16 -> timeline 2-6.
+    const middle = (job.result?.cues || []).find((cue) => cue.text === 'middle line');
+    expect(middle?.start).toBeCloseTo(2, 3);
+    expect(middle?.end).toBeCloseTo(6, 3);
+  });
+
+  it('duplicates a cue that falls in two used windows', async () => {
+    mocks.mediaFindFirst.mockResolvedValue({
+      media_id: 1,
+      file_path: 'audio/song.mp3',
+      duration: 30,
+    });
+    mocks.getLlmApiKey.mockResolvedValue(undefined);
+    mocks.getTranscribeJob.mockResolvedValue({
+      job_id: 'job-1',
+      status: 'done',
+      stage: 'Selesai',
+      progress: 100,
+      eta_seconds: 0,
+      error: null,
+      result: {
+        duration: 30,
+        language: 'en',
+        segments: [{ start: 8, end: 12, text: 'spanning line' }],
+      },
+    });
+
+    const reply = fakeReply();
+    await startAutoSubtitleHandler(
+      {
+        params: { id: '1' },
+        user: { userId: 7 },
+        body: {
+          audioWindows: [
+            { sourceStart: 0, sourceEnd: 10, timelineStart: 0 },
+            { sourceStart: 10, sourceEnd: 20, timelineStart: 100 },
+          ],
+        },
+      } as any,
+      reply,
+    );
+    const job = await waitForJob(1, 7, (reply.body as any).job_id);
+    const spanning = (job.result?.cues || []).filter((cue) => cue.text === 'spanning line');
+    expect(spanning).toHaveLength(2);
+    expect(spanning.map((cue) => Math.round(cue.start)).sort((a, b) => a - b)).toEqual([8, 100]);
+  });
+
+  it('reports a clear Gemini failure category instead of only 502', async () => {
+    mocks.refineSubtitles.mockRejectedValue(
+      Object.assign(new Error('Gemini API quota/rate limit (code=429)'), {
+        statusCode: 502,
+        code: 'LLM_UNAVAILABLE',
+        category: 'quota',
+      }),
+    );
+    const reply = fakeReply();
+    await startAutoSubtitleHandler(
+      { params: { id: '1' }, user: { userId: 7 }, body: {} } as any,
+      reply,
+    );
+    const job = await waitForJob(1, 7, (reply.body as any).job_id);
+    expect(job.result?.source).toBe('fallback');
+    expect(job.result?.fallback_category).toBe('quota');
+    expect(job.result?.fallback_reason).toContain('kuota');
   });
 });
