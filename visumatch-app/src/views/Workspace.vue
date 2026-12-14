@@ -39,6 +39,14 @@ import {
   usedAudioSpan,
 } from '../utils/audioWindows'
 import {
+  buildClipSnapshot,
+  isSupportedSubtitleSession,
+  normalizeAudioWindows,
+  planSubtitleAdjustment,
+  shouldShowAudioChangedBanner as shouldShowAudioChanged,
+  timelineCueToSourceRange,
+} from '../utils/subtitleSessions'
+import {
   MAX_TRANSITION_DURATION,
   MIN_TRANSITION_DURATION,
   resolveTransitionPreset,
@@ -196,6 +204,12 @@ const {
   getClipSettings,
   setClipSettings,
   copyClipSettings,
+  brollSession,
+  subtitleSession,
+  dismissedAudioFingerprint,
+  setBrollSession,
+  setSubtitleSession,
+  setDismissedAudioFingerprint,
   flush: flushEditorState,
 } = useEditorState()
 
@@ -249,6 +263,24 @@ const showWorkspaceOnboarding = computed(
   () => hasAudioClips.value && aiClips.value.length === 0 && textClips.value.length === 0,
 )
 const showPipelineStatus = computed(() => pipelineStatus.value.status !== 'idle')
+
+// Fingerprint of the current audio arrangement (trim/split/move only; volume,
+// fade and mute are not part of the windows). Used to detect "the song changed
+// since the last generate/subtitle".
+const currentAudioFingerprint = computed(() =>
+  audioWindowsFingerprint(generateAudioWindows.value),
+)
+// No automatic action: the banner is purely informational until the user picks
+// an action. Hidden when there is no session (old projects) or when the user
+// dismissed this exact arrangement.
+const showAudioChangedBanner = computed(() =>
+  shouldShowAudioChanged({
+    sessions: [brollSession.value, subtitleSession.value],
+    currentFingerprint: currentAudioFingerprint.value,
+    dismissedFingerprint: dismissedAudioFingerprint.value,
+  }),
+)
+const subtitleAdjustUndo = ref(null)
 
 const activeVideoLayers = computed(() => {
   const time = currentTime.value
@@ -848,6 +880,12 @@ const submitAutoBroll = async (strategy = 'auto') => {
   brollStage.value = 'Memulai'
   brollJobId.value = null
   const requestToken = ++brollRequestToken
+  // Capture the exact windows/fingerprint this run uses so a successful
+  // generate can record them as the session (for the "audio changed" banner).
+  const requestWindows = brollFile.value ? [] : windows.map((window) => ({ ...window }))
+  const requestFingerprint = brollFile.value
+    ? null
+    : audioWindowsFingerprint(requestWindows)
 
   const formData = new FormData()
   formData.append('contextHint', brollContextHint.value.trim())
@@ -896,6 +934,18 @@ const submitAutoBroll = async (strategy = 'auto') => {
         brollAnalysis.value = res.analysis
         brollWarnings.value = res.warnings || []
         brollUndoToken.value = res.analysis?.undo_token || null
+        // Remember the arrangement this generate used so later audio edits can
+        // show the "song changed" banner (informational only).
+        if (requestFingerprint) {
+          setBrollSession(
+            {
+              fingerprint: requestFingerprint,
+              windows: requestWindows,
+              createdAt: Date.now(),
+            },
+            api,
+          )
+        }
         showToast('B-Roll AI berhasil disinkronkan ke timeline', 'success')
         finish()
         await loadTimeline()
@@ -1146,13 +1196,20 @@ const closeAutoSubtitle = () => {
 // the source audio, so map them through the A-Roll audio clip position/trim
 // before placing them on the timeline (preview and ASS export both read the
 // resulting timeline start/end, so they stay consistent).
-const handleApplySubtitles = ({ cues, shiftSeconds = 0, timelineMapped = false } = {}) => {
+const handleApplySubtitles = ({
+  cues,
+  shiftSeconds = 0,
+  timelineMapped = false,
+  audioWindows = [],
+  sourceCues = [],
+} = {}) => {
   const list = Array.isArray(cues) ? cues : []
   if (!list.length) return
   // When the backend already mapped cues through the used audio windows, the
   // times are timeline time — do not map again. Legacy responses are mapped
   // through the main audio clip as before.
   const shift = Number(shiftSeconds) || 0
+  const windows = timelineMapped ? normalizeAudioWindows(audioWindows) : []
   const placed = timelineMapped
     ? list.map((cue) => {
         const start = Math.max(0, Number(cue.start) + shift)
@@ -1171,8 +1228,12 @@ const handleApplySubtitles = ({ cues, shiftSeconds = 0, timelineMapped = false }
           null,
         shiftSeconds: shift,
       })
+
+  const textClipIds = []
+  const snapshots = {}
   let added = 0
-  for (const cue of placed) {
+  for (let index = 0; index < placed.length; index += 1) {
+    const cue = placed[index]
     const start = clamp(cue.start, 0, Math.max(0, maxTimelineDuration.value - 0.3))
     const rawDuration = cue.end - cue.start
     const duration = clamp(rawDuration > 0 ? rawDuration : 1, 0.5, 30)
@@ -1180,14 +1241,149 @@ const handleApplySubtitles = ({ cues, shiftSeconds = 0, timelineMapped = false }
       { text: String(cue.text || '').slice(0, 500), start, duration, ...textPresetStyle(DEFAULT_TEXT_PRESET) },
       api,
     )
-    if (created) added += 1
+    if (!created) continue
+    added += 1
+    textClipIds.push(created.id)
+    // Source range is derived from the timeline cue BEFORE the optional global
+    // shift, mapped back through the windows that produced it.
+    const sourceCue = list[index]
+    const range = windows.length
+      ? timelineCueToSourceRange(
+          { start: sourceCue?.start ?? cue.start, end: sourceCue?.end ?? cue.end },
+          windows,
+        )
+      : { sourceStart: cue.start, sourceEnd: cue.end }
+    if (range) snapshots[created.id] = buildClipSnapshot(created, range)
   }
+
   if (added > 0) {
+    // Store a re-alignable session: source cues + windows + clip ids + snapshots
+    // (snapshots let "Sesuaikan subtitle" avoid overwriting manual edits).
+    const sessionSourceCues = (Array.isArray(sourceCues) ? sourceCues : [])
+      .map((cue) => ({
+        sourceStart: Number(cue?.source_start ?? cue?.sourceStart),
+        sourceEnd: Number(cue?.source_end ?? cue?.sourceEnd),
+        text: String(cue?.text || ''),
+        type: cue?.type === 'instrument' ? 'instrument' : 'lyric',
+        lowConfidence: cue?.low_confidence === true || cue?.lowConfidence === true,
+        repeated: cue?.repeated === true,
+      }))
+      .filter((cue) => Number.isFinite(cue.sourceStart) && Number.isFinite(cue.sourceEnd))
+    const sessionWindows = windows.length ? windows : generateAudioWindows.value
+    setSubtitleSession(
+      {
+        sourceType: 'whisper',
+        mediaId: arollMedia.value?.media_id ?? null,
+        fingerprint: audioWindowsFingerprint(sessionWindows),
+        windows: sessionWindows,
+        cues: sessionSourceCues,
+        textClipIds,
+        snapshots,
+        createdAt: Date.now(),
+      },
+      api,
+    )
+    subtitleAdjustUndo.value = null
     showToast(`${added} baris subtitle ditambahkan ke timeline`, 'success')
     isAutoSubtitleOpen.value = false
   } else {
     showToast('Tidak ada baris subtitle yang bisa ditambahkan', 'info')
   }
+}
+
+/**
+ * Re-align the recorded subtitle session to the current audio windows, using
+ * the stored SOURCE cues (no Whisper/Gemini). Only clips that were created by
+ * this session and have NOT been manually edited are moved; the rest are
+ * skipped and reported. A one-step undo restores the previous times.
+ */
+const adjustSubtitlesFromSession = () => {
+  const session = subtitleSession.value
+  if (!session || !isSupportedSubtitleSession(session)) {
+    showToast('Belum ada subtitle dari sesi ini untuk disesuaikan', 'info')
+    return
+  }
+  if (!hasAudioClips.value) {
+    showToast(
+      'Semua klip audio sudah dihapus. Tambahkan lagu lagi lalu buat subtitle baru.',
+      'info',
+    )
+    return
+  }
+  const currentMediaId = arollMedia.value?.media_id ?? null
+  if (
+    session.mediaId != null &&
+    currentMediaId != null &&
+    session.mediaId !== currentMediaId
+  ) {
+    showToast('Lagu sudah diganti dengan file lain. Buat subtitle baru untuk lagu ini.', 'info')
+    return
+  }
+  if (generateWindowsOverlap.value.length > 0) {
+    showToast('Klip audio bertumpuk di timeline. Rapikan dulu sebelum menyesuaikan subtitle.', 'info')
+    return
+  }
+  const windows = generateAudioWindows.value
+  const snapshots = { ...(session.snapshots || {}) }
+  const plan = planSubtitleAdjustment(session, textClips.value, windows)
+  const before = []
+  let updated = 0
+  for (const update of plan.updates) {
+    const clip = textClips.value.find((item) => item.id === update.id)
+    if (!clip) continue
+    before.push({ id: update.id, start: clip.start, duration: clip.duration })
+    const updatedClip = updateTextClip(
+      update.id,
+      { start: update.start, duration: update.duration },
+      api,
+    )
+    if (updatedClip) {
+      snapshots[update.id] = buildClipSnapshot(updatedClip, {
+        sourceStart: update.sourceStart,
+        sourceEnd: update.sourceEnd,
+      })
+    }
+    updated += 1
+  }
+
+  if (updated > 0) {
+    setSubtitleSession(
+      {
+        ...session,
+        fingerprint: audioWindowsFingerprint(windows),
+        windows,
+        snapshots,
+        updatedAt: Date.now(),
+      },
+      api,
+    )
+    subtitleAdjustUndo.value = { before, previousSession: session }
+  }
+
+  const notes = []
+  if (updated > 0) notes.push(`${updated} baris disesuaikan`)
+  if (plan.skippedManual > 0) notes.push(`${plan.skippedManual} baris diedit manual (dilewati)`)
+  if (plan.skippedOutside > 0) notes.push(`${plan.skippedOutside} baris di luar audio terpakai (dilewati)`)
+  if (notes.length === 0) {
+    showToast('Tidak ada baris subtitle yang bisa disesuaikan', 'info')
+    return
+  }
+  showToast(notes.join(' · '), updated > 0 ? 'success' : 'info')
+}
+
+const undoSubtitleAdjustment = () => {
+  const undo = subtitleAdjustUndo.value
+  if (!undo) return
+  for (const item of undo.before || []) {
+    updateTextClip(item.id, { start: item.start, duration: item.duration }, api)
+  }
+  if (undo.previousSession) setSubtitleSession(undo.previousSession, api)
+  subtitleAdjustUndo.value = null
+  showToast('Penyesuaian subtitle diurungkan', 'success')
+}
+
+const dismissAudioChanged = () => {
+  setDismissedAudioFingerprint(currentAudioFingerprint.value, api)
 }
 
 const handleTextPatch = (payload) => {
@@ -2263,6 +2459,59 @@ onUnmounted(() => {
         @click="triggerUploadARoll"
       >
         Unggah ulang A-Roll
+      </button>
+    </div>
+
+    <div
+      v-if="showAudioChangedBanner"
+      class="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-ochre/50 bg-ochre/10 px-4 py-2 text-xs"
+      role="status"
+    >
+      <div class="flex min-w-0 items-center gap-2">
+        <CircleAlert class="h-4 w-4 shrink-0 text-ochre" />
+        <span class="shrink-0 font-semibold text-ochre">Lagu sudah diubah sejak terakhir generate.</span>
+        <span class="truncate text-mist">
+          B-Roll dan subtitle lama belum mengikuti suntingan terbaru.
+        </span>
+      </div>
+      <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="rounded-chip border border-brand/40 bg-brand/15 px-2.5 py-1 text-[11px] font-semibold text-brand transition-colors hover:bg-brand/25 disabled:opacity-40"
+          :disabled="!hasAudioClips"
+          @click="openBrollModal"
+        >
+          Generate ulang
+        </button>
+        <button
+          type="button"
+          class="rounded-chip border border-edge bg-raise px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:bg-edge"
+          @click="adjustSubtitlesFromSession"
+        >
+          Sesuaikan subtitle
+        </button>
+        <button
+          type="button"
+          class="rounded-chip border border-edge bg-raise px-2.5 py-1 text-[11px] font-medium text-mist transition-colors hover:bg-edge hover:text-ink"
+          @click="dismissAudioChanged"
+        >
+          Abaikan
+        </button>
+      </div>
+    </div>
+
+    <div
+      v-if="subtitleAdjustUndo"
+      class="flex shrink-0 items-center justify-between gap-3 border-b border-edge bg-raise/60 px-4 py-1.5 text-xs"
+      role="status"
+    >
+      <span class="text-mist">Subtitle sudah disesuaikan ke lagu hasil suntingan.</span>
+      <button
+        type="button"
+        class="shrink-0 rounded-chip border border-edge bg-panel px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:bg-edge"
+        @click="undoSubtitleAdjustment"
+      >
+        Urungkan
       </button>
     </div>
 

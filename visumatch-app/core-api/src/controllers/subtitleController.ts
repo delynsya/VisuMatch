@@ -72,6 +72,36 @@ function countLowConfidence(cues: SubtitleCue[]): number {
 }
 
 /**
+ * The distinct source-audio cues behind a result (source time), so the client
+ * can store them in a session and re-align later without re-transcribing.
+ */
+function dedupeSourceCues(cues: SubtitleCue[]): {
+  source_start: number;
+  source_end: number;
+  text: string;
+  type: 'lyric' | 'instrument';
+  low_confidence: boolean;
+  repeated: boolean;
+}[] {
+  const seen = new Set<string>();
+  const result: ReturnType<typeof dedupeSourceCues> = [];
+  for (const cue of cues) {
+    const key = `${Math.round(cue.start * 1000)}|${Math.round(cue.end * 1000)}|${cue.text}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({
+      source_start: cue.start,
+      source_end: cue.end,
+      text: cue.text,
+      type: cue.type,
+      low_confidence: cue.lowConfidence === true,
+      repeated: cue.repeated === true,
+    });
+  }
+  return result;
+}
+
+/**
  * Turn a Gemini/ai-service failure into a category + human-readable reason so
  * the UI can say WHY it fell back instead of only showing "502".
  * The 502 originates in the ai-service (its call to Gemini failed); core-api
@@ -363,8 +393,20 @@ async function runJob(params: RunParams): Promise<void> {
     ) => {
       const clamped = clampCues(cues, duration);
       const mapped = mapResultToTimeline(clamped, audioWindows);
+      // Only source cues that fall inside a used window are worth keeping.
+      const usedSourceCues =
+        audioWindows && audioWindows.length > 0
+          ? clamped.filter((cue) =>
+              audioWindows.some(
+                (window) =>
+                  Math.min(cue.end, window.sourceEnd) - Math.max(cue.start, window.sourceStart) >
+                  0.05,
+              ),
+            )
+          : clamped;
       return {
         cues: mapped.cues,
+        source_cues: dedupeSourceCues(usedSourceCues),
         dropped_cues: droppedCues,
         timeline_mapped: mapped.timelineMapped,
         audio_windows: windowsPayload,

@@ -23,6 +23,11 @@ class HealthResponse(BaseModel):
     whisper_word_timestamps: Optional[bool] = None
     device_note: Optional[str] = None
     model_error: Optional[str] = None
+    # Lightweight Gemini model validation (never contains the API key).
+    llm_model: Optional[str] = None
+    llm_model_status: Optional[str] = None
+    llm_model_message: Optional[str] = None
+    llm_model_checked_at: Optional[str] = None
 
 
 # Transcribe Schemas

@@ -83,6 +83,12 @@ export function useEditorState() {
   const tracks = ref(defaultTracks())
   const clipSettings = ref({})
   const transitions = ref({})
+  // Generate/subtitle sessions and the dismissed "audio changed" fingerprint.
+  // These live in the same editor state file as the clips (no schema change and
+  // no STATE_VERSION bump), so old projects without them simply have no banner.
+  const brollSession = ref(null)
+  const subtitleSession = ref(null)
+  const dismissedAudioFingerprint = ref(null)
   let currentProjectId = null
   let currentMediaId = null
   let saveTimer = null
@@ -263,6 +269,20 @@ export function useEditorState() {
     } else {
       transitions.value = {}
     }
+    // Optional sessions (added after STATE_VERSION 4). Old state simply has
+    // none, so no banner is shown and nothing is lost.
+    brollSession.value =
+      state.brollSession && typeof state.brollSession === 'object'
+        ? { ...state.brollSession }
+        : null
+    subtitleSession.value =
+      state.subtitleSession && typeof state.subtitleSession === 'object'
+        ? { ...state.subtitleSession }
+        : null
+    dismissedAudioFingerprint.value =
+      typeof state.dismissedAudioFingerprint === 'string'
+        ? state.dismissedAudioFingerprint
+        : null
   }
 
   const refreshClipSrc = (arollMedia, src) => {
@@ -290,7 +310,27 @@ export function useEditorState() {
     tracks: tracks.value,
     clipSettings: clipSettings.value,
     transitions: transitions.value,
+    brollSession: brollSession.value,
+    subtitleSession: subtitleSession.value,
+    dismissedAudioFingerprint: dismissedAudioFingerprint.value,
   })
+
+  const setBrollSession = (session, api) => {
+    brollSession.value =
+      session && typeof session === 'object' ? { ...session } : null
+    schedulePersist(api)
+  }
+
+  const setSubtitleSession = (session, api) => {
+    subtitleSession.value =
+      session && typeof session === 'object' ? { ...session } : null
+    schedulePersist(api)
+  }
+
+  const setDismissedAudioFingerprint = (fingerprint, api) => {
+    dismissedAudioFingerprint.value = fingerprint ? String(fingerprint) : null
+    schedulePersist(api)
+  }
 
   const persistLocal = () => {
     if (!currentProjectId) return
@@ -759,6 +799,12 @@ export function useEditorState() {
     setTransition,
     removeTransition,
     audioClipAt,
+    brollSession,
+    subtitleSession,
+    dismissedAudioFingerprint,
+    setBrollSession,
+    setSubtitleSession,
+    setDismissedAudioFingerprint,
     flush,
     serialize,
   }

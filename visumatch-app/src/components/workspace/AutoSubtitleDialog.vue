@@ -261,6 +261,10 @@ const applyToTimeline = () => {
     // Cue times are already timeline time when the backend mapped them through
     // the used audio windows; the parent must then skip source->timeline mapping.
     timelineMapped: result.value?.timeline_mapped === true,
+    // Windows used for the mapping and the distinct source cues (source time),
+    // so the parent can store a re-alignable subtitle session.
+    audioWindows: result.value?.audio_windows || [],
+    sourceCues: result.value?.source_cues || [],
   })
   emit('close')
 }

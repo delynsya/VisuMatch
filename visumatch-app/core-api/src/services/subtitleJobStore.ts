@@ -42,6 +42,15 @@ export interface SubtitleJobResult {
     text: string;
     reason: string;
   }[];
+  /** Distinct source-audio cues (source time) for a re-alignable session. */
+  source_cues?: {
+    source_start: number;
+    source_end: number;
+    text: string;
+    type: 'lyric' | 'instrument';
+    low_confidence: boolean;
+    repeated: boolean;
+  }[];
   /** True when cue times are timeline time (mapped through audio windows). */
   timeline_mapped?: boolean;
   /** The audio windows the cues were mapped through. */

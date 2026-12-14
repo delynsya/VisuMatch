@@ -245,6 +245,32 @@ def _should_skip_vad(coverage: Optional[Dict], duration: float) -> bool:
     return False
 
 
+def _vad_coverage_slice(wav_path: Path, start_s: float, end_s: float) -> Optional[Dict]:
+    """Silero VAD coverage for a sub-range of a wav (temp file). Cheap, no STT."""
+    if end_s - start_s <= 0:
+        return None
+    tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+    tmp.close()
+    path = Path(tmp.name)
+    try:
+        with wave.open(str(wav_path), "rb") as w:
+            sr = w.getframerate() or 16000
+            params = w.getparams()
+            w.setpos(int(max(0.0, start_s) * sr))
+            frames = w.readframes(int(max(0.0, end_s - start_s) * sr))
+        with wave.open(str(path), "wb") as out:
+            out.setparams(params)
+            out.writeframes(frames)
+        return _vad_coverage(path, max(0.0, end_s - start_s))
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 class BaseSTTService(ABC):
     @abstractmethod
     def load_model(self) -> None:
@@ -453,6 +479,97 @@ class FasterWhisperSTTService(BaseSTTService):
                 on_progress(min(1.0, float(segment.end) / total))
         return raw, info
 
+    def _recover_tail(
+        self,
+        wav_path: Path,
+        language: Optional[str],
+        from_s: float,
+        duration: float,
+        existing: List[TranscribeSegment],
+    ) -> List[TranscribeSegment]:
+        """Re-transcribe [from_s - pad, duration] with a permissive decode.
+
+        Returns only new, non-hallucination lyric segments that do not overlap
+        the existing transcript. Recovered segments are flagged low_confidence so
+        the UI marks them for review (they are the densest, hardest part).
+        """
+        pad = float(settings.WHISPER_TAIL_RETRY_PAD_SEC or 1.0)
+        start = max(0.0, from_s - pad)
+        if duration - start <= 0.5:
+            return []
+
+        tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        tmp.close()
+        path = Path(tmp.name)
+        try:
+            with wave.open(str(wav_path), "rb") as w:
+                sr = w.getframerate() or 16000
+                params = w.getparams()
+                w.setpos(int(start * sr))
+                frames = w.readframes(int((duration - start) * sr))
+            with wave.open(str(path), "wb") as out:
+                out.setparams(params)
+                out.writeframes(frames)
+
+            segs_gen, _info = self._model.transcribe(
+                str(path),
+                language=language if language else None,
+                beam_size=8,
+                temperature=[0.0, 0.2, 0.4],
+                condition_on_previous_text=False,
+                no_speech_threshold=0.9,
+                log_prob_threshold=-1.5,
+                compression_ratio_threshold=2.8,
+                word_timestamps=True,
+                vad_filter=False,
+            )
+            recovered: List[TranscribeSegment] = []
+            for seg in segs_gen:
+                text = _normalize_text(getattr(seg, "text", ""))
+                if not text or _looks_like_hallucination(text):
+                    continue
+                compression = float(getattr(seg, "compression_ratio", 1.0) or 1.0)
+                if compression >= 2.6:
+                    continue
+                gstart = round(max(from_s - 0.5, start + float(seg.start)), 2)
+                gend = round(min(duration, start + float(seg.end)), 2)
+                if gend - gstart < 0.4:
+                    continue
+                # Never duplicate/overlap what the main pass already kept.
+                if any(gstart < s.end and gend > s.start for s in existing):
+                    continue
+                if any(gstart < r.end and gend > r.start for r in recovered):
+                    continue
+                recovered.append(
+                    TranscribeSegment(
+                        start=gstart,
+                        end=gend,
+                        text=text,
+                        avg_logprob=round(float(getattr(seg, "avg_logprob", 0.0) or 0.0), 4),
+                        no_speech_prob=round(float(getattr(seg, "no_speech_prob", 0.0) or 0.0), 4),
+                        compression_ratio=round(compression, 3),
+                        low_confidence=True,
+                        words=[
+                            {
+                                "start": round(max(0.0, start + float(w.start)), 2),
+                                "end": round(max(0.0, start + float(w.end)), 2),
+                                "word": _normalize_text(getattr(w, "word", "")),
+                                "probability": round(float(getattr(w, "probability", 0.0) or 0.0), 4),
+                            }
+                            for w in (getattr(seg, "words", None) or [])
+                        ],
+                    )
+                )
+            return recovered
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("STT: tail recovery failed: %s", exc)
+            return []
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
     def _transcribe_blocking(
         self,
         wav_path: Path,
@@ -567,6 +684,36 @@ class FasterWhisperSTTService(BaseSTTService):
                     )
                 )
                 previous_text = text
+
+            # Tail recovery: the KEPT transcript can end well before the audio
+            # ends when the main pass drops dense/quiet vocals (high no_speech).
+            # Re-transcribe only that gap with a stronger, permissive decode, but
+            # only when the gap still has speech (cheap VAD) and audio energy, so
+            # a purely instrumental outro is never turned into lyrics.
+            if settings.WHISPER_TAIL_RETRY and duration > 0 and segments:
+                kept_last = max(s.end for s in segments)
+                gap = duration - kept_last
+                min_gap = float(settings.WHISPER_TAIL_RETRY_MIN_GAP_SEC or 8.0)
+                if gap >= min_gap and _tail_has_audio(wav_path, kept_last, min_span=min_gap):
+                    gap_vad = _vad_coverage_slice(wav_path, kept_last, duration)
+                    if gap_vad and gap_vad.get("ratio", 0.0) > 0.0:
+                        recovered = self._recover_tail(
+                            wav_path,
+                            language,
+                            kept_last,
+                            duration,
+                            existing=segments,
+                        )
+                        if recovered:
+                            segments.extend(recovered)
+                            segments.sort(key=lambda s: s.start)
+                            logger.info(
+                                "STT: tail recovery added %d segment(s) in gap %.1f-%.1fs (vad_ratio=%.3f).",
+                                len(recovered),
+                                kept_last,
+                                duration,
+                                gap_vad.get("ratio", 0.0),
+                            )
 
             if on_progress is not None:
                 report(1.0)

@@ -87,8 +87,13 @@ describe('Transcription cache cleanup helpers', () => {
     await expect(fsp.access(other)).resolves.toBeUndefined();
   });
 
-  it('deleteProjectHandler removes the cache for the project owner', async () => {
+  it('deleteProjectHandler removes the cache and editor state (lyrics) for the project', async () => {
     const cacheDir = await seedCache(3, 9);
+    const editorDir = path.join(tempRoot, 'project-editor');
+    await fsp.mkdir(editorDir, { recursive: true });
+    const editorFile = path.join(editorDir, '9.json');
+    await fsp.writeFile(editorFile, JSON.stringify({ subtitleSession: { cues: [] } }));
+
     controllerMocks.projectFindUnique.mockResolvedValue({
       project_id: 9,
       user_id: 3,
@@ -112,6 +117,7 @@ describe('Transcription cache cleanup helpers', () => {
     await deleteProjectHandler({ params: { id: '9' }, log: { warn: vi.fn() } } as any, reply);
 
     await expect(fsp.access(cacheDir)).rejects.toThrow();
+    await expect(fsp.access(editorFile)).rejects.toThrow();
   });
 });
 
@@ -123,5 +129,14 @@ describe('delete-demo-user script wiring', () => {
     );
     expect(source).toContain('transcriptionCacheUserDir');
     expect(source).toContain("fileCandidates.add(transcriptionCacheUserDir(user.user_id))");
+  });
+
+  it('removes the project editor state (which stores subtitle lyrics)', async () => {
+    const source = await fsp.readFile(
+      path.join(process.cwd(), 'src', 'scripts', 'delete-demo-user.ts'),
+      'utf8',
+    );
+    expect(source).toContain("'project-editor'");
+    expect(source).toContain('`${project.project_id}.json`');
   });
 });

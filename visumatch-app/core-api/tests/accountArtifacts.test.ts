@@ -46,4 +46,18 @@ describe('Account deletion removes the transcription cache', () => {
     await expect(fsp.access(cacheDir)).rejects.toThrow();
     await expect(fsp.access(arollDir)).rejects.toThrow();
   });
+
+  it('removes the editor state file that stores subtitle lyrics', async () => {
+    const userId = 3;
+    const projectId = 9;
+    const editorDir = path.join(tempRoot, 'project-editor');
+    await fsp.mkdir(editorDir, { recursive: true });
+    const editorFile = path.join(editorDir, `${projectId}.json`);
+    await fsp.writeFile(editorFile, JSON.stringify({ subtitleSession: { cues: [] } }));
+
+    const logger = { warn: vi.fn(), info: vi.fn() };
+    await removeProjectArtifacts([projectId], userId, logger as any);
+
+    await expect(fsp.access(editorFile)).rejects.toThrow();
+  });
 });

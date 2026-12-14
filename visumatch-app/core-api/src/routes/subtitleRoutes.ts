@@ -7,7 +7,8 @@ import {
 import { authenticate, authorizeRole, checkProjectOwnership } from '../middlewares/auth.js';
 
 /**
- * Auto-subtitle (Whisper transcript + optional Gemini cleanup).
+ * Auto-subtitle (Whisper transcript + optional Gemini cleanup) and paste-lyrics
+ * alignment (align the user's own lines to Whisper word timestamps).
  *
  * Start returns 202 with a job id; the client polls the status endpoint. Jobs
  * are scoped to the owning project and user.
@@ -48,7 +49,7 @@ export function registerSubtitleRoutes(app: FastifyInstance) {
     {
       preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership],
       schema: {
-        description: 'Status job auto subtitle (hanya pemilik proyek).',
+        description: 'Status job auto subtitle / penyejajaran lirik (hanya pemilik proyek).',
         tags: ['Auto Subtitle'],
         summary: 'Status auto subtitle',
         security: [{ Bearer: [] }],

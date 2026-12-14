@@ -34,6 +34,18 @@ class Settings(BaseSettings):
     # Segments whose confidence is below these are kept but flagged for review.
     WHISPER_LOW_CONF_LOGPROB: float = -0.8
     WHISPER_LOW_CONF_NO_SPEECH: float = 0.6
+    # Tail recovery: when the KEPT transcript ends well before the audio ends and
+    # that gap still has speech (cheap VAD) and audio energy, re-transcribe only
+    # the gap with a stronger, more permissive decode. Recovers dense/quiet
+    # vocals that the main pass drops (high no_speech_prob). Never transcribes a
+    # purely instrumental tail (VAD ratio 0 -> skipped).
+    WHISPER_TAIL_RETRY: bool = True
+    WHISPER_TAIL_RETRY_MIN_GAP_SEC: float = 8.0
+    WHISPER_TAIL_RETRY_PAD_SEC: float = 1.0
+    # Opt-in: re-transcribe low-confidence segments with beam 8 + temperature
+    # fallback. Off by default because its accuracy gain is unverified without a
+    # reference; it roughly adds 50% processing time.
+    WHISPER_RETRY_LOW_CONF: bool = False
     # Verbose subtitle diagnostics (detected language, raw vs refined text,
     # per-segment confidence). Never logs secrets/API keys.
     SUBTITLE_DEBUG: bool = False
@@ -42,6 +54,13 @@ class Settings(BaseSettings):
     # gemini-2.5-flash now returns 404 ("no longer available to new users");
     # gemini-3.5-flash-lite is the current replacement recommended by the API.
     LLM_MODEL: str = "gemini-3.5-flash-lite"
+    # Optional key used ONLY for the lightweight startup model check. The normal
+    # flow passes the key per request (X-LLM-Api-Key); leave empty to skip the
+    # startup check. Never logged.
+    LLM_API_KEY: str = ""
+    # Lightweight `models.get` validation of LLM_MODEL (no generate quota).
+    LLM_MODEL_CHECK_ON_STARTUP: bool = True
+    LLM_MODEL_CHECK_TIMEOUT_SEC: float = 5.0
     # Base timeout for a single audio-context request. It scales up with the
     # transcript size (seconds added per 1000 transcript characters) and is
     # capped by LLM_TIMEOUT_MAX_SEC. One retry is attempted on timeout.

@@ -31,6 +31,7 @@ from app.schemas.api_models import (
 )
 from app.services.audio_context import build_fallback_plan
 from app.services.llm import GeminiLLMService
+from app.services import llm_health
 from app.services.nlp import clean_and_tokenize, extract_fallback_keywords
 from app.services.stt import (
     stt_service,
@@ -64,6 +65,18 @@ async def transcribe_endpoint(req: TranscribeRequest):
     # Fail fast with a clear 503 instead of a NoneType error.
     stt_service.ensure_ready()
     return await stt_service.transcribe(file_path, req.language)
+
+
+@router.post("/llm/check")
+async def llm_check_endpoint(
+    x_llm_api_key: Optional[str] = Header(default=None, alias="X-LLM-Api-Key"),
+):
+    """Validate LLM_MODEL with the supplied key via a lightweight models.get.
+
+    Does not spend generate quota and never returns/logs the key. core-api calls
+    this with the key it actually uses so the real configuration is validated.
+    """
+    return llm_health.check_with_key(x_llm_api_key)
 
 
 @router.post("/transcribe/jobs", response_model=TranscribeJobStartResponse)

@@ -724,6 +724,17 @@ describe('Auto subtitle controller', () => {
     const middle = (job.result?.cues || []).find((cue) => cue.text === 'middle line');
     expect(middle?.start).toBeCloseTo(2, 3);
     expect(middle?.end).toBeCloseTo(6, 3);
+
+    // The result also carries the distinct SOURCE cues (original file time) so
+    // the client can store a re-alignable session without re-transcribing.
+    const sourceMiddle = (job.result?.source_cues || []).find(
+      (cue) => cue.text === 'middle line',
+    );
+    expect(sourceMiddle?.source_start).toBeCloseTo(12, 3);
+    expect(sourceMiddle?.source_end).toBeCloseTo(16, 3);
+    expect(
+      (job.result?.source_cues || []).some((cue) => cue.text === 'intro line'),
+    ).toBe(false);
   });
 
   it('duplicates a cue that falls in two used windows', async () => {

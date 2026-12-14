@@ -5,6 +5,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from app.api.routes import router as api_router
 from app.services.stt import stt_service
+from app.services import llm_health
 from app.core.config import settings
 from app.core.errors import ServiceException
 from app.schemas.api_models import HealthResponse
@@ -39,6 +40,9 @@ async def lifespan(app: FastAPI):
             "STT model FAILED to load: %s",
             stt_service.health_info().get("model_error"),
         )
+    # Lightweight, non-blocking Gemini model validation (models.get, no generate
+    # quota). Reports through /health; never blocks startup and never logs a key.
+    llm_health.start_background_check()
     yield
 
 
@@ -92,7 +96,11 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 # Health check endpoint (No Auth Required)
 @app.get("/health", response_model=HealthResponse)
 async def health_check():
-    return HealthResponse(status="ok", **stt_service.health_info())
+    return HealthResponse(
+        status="ok",
+        **stt_service.health_info(),
+        **llm_health.health_fields(),
+    )
 
 
 # Include authenticated v1 routes

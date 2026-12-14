@@ -194,6 +194,12 @@ export async function deleteProjectHandler(request: FastifyRequest, reply: Fasti
   // Cached transcripts contain lyrics; remove them with the project.
   await removeTranscriptionCacheForProject(project.user_id, projectId);
 
+  // Editor state (including stored subtitle sessions with lyrics) lives in
+  // storage/project-editor/<id>.json and must not outlive the project.
+  await fs
+    .rm(path.join(config.storageRoot, 'project-editor', `${projectId}.json`), { force: true })
+    .catch(() => undefined);
+
   // Delete timeline rows first so the user_clip FK (RESTRICT) cannot block
   // the project cascade when uploaded clips are still referenced.
   // Collect B-Roll references before the timeline rows disappear so their
