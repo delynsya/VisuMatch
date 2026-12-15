@@ -91,9 +91,17 @@ describe('Stricter relevance (clip 582 regression)', () => {
 
   it('requires two core matches for a multi-word query', () => {
     expect(isRelevantBrollResult('city night', { tags: ['city', 'street'] })).toBe(false);
+    // B4: "man" is generic now, so the subject must be concrete ("cyclist").
     expect(
-      isRelevantBrollResult('man walking downtown', { tags: ['man', 'walking', 'street'] }),
+      isRelevantBrollResult('cyclist walking downtown', {
+        tags: ['cyclist', 'walking', 'street'],
+      }),
     ).toBe(true);
+    expect(
+      isRelevantBrollResult('cyclist walking downtown', {
+        tags: ['man', 'walking', 'street'],
+      }),
+    ).toBe(false);
   });
 
   it('does not let generic words alone make a result relevant', () => {

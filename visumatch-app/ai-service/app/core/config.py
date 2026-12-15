@@ -67,6 +67,14 @@ class Settings(BaseSettings):
     LLM_TIMEOUT_SEC: float = 45.0
     LLM_TIMEOUT_PER_1K_CHARS: float = 6.0
     LLM_TIMEOUT_MAX_SEC: float = 150.0
+    # Resilience for transient provider failures ("high demand"/503/429/network).
+    # A failed attempt is retried with an escalating delay (2s, then up to 6s),
+    # but the whole sequence stays under LLM_RETRY_BUDGET_SEC so a generate call
+    # can never hang. Model-not-found / invalid-key are never retried.
+    LLM_RETRY_MAX_ATTEMPTS: int = 2
+    LLM_RETRY_BASE_DELAY_SEC: float = 2.0
+    LLM_RETRY_MAX_DELAY_SEC: float = 6.0
+    LLM_RETRY_BUDGET_SEC: float = 20.0
     # Cap the transcript embedded in the prompt so a very long song cannot blow
     # up the request. Head+tail is kept when over the cap.
     LLM_MAX_TRANSCRIPT_CHARS: int = 6000

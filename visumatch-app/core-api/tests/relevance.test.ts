@@ -29,8 +29,11 @@ describe('B-Roll relevance rules', () => {
   });
 
   it('accepts at least two exact tokens in a longer query', () => {
+    // B4: the main subject must be concrete; "man" is generic and cannot carry.
     expect(
-      isRelevantBrollResult('man walking downtown', { tags: ['man', 'walking', 'street'] }),
+      isRelevantBrollResult('cyclist walking downtown', {
+        tags: ['cyclist', 'walking', 'street'],
+      }),
     ).toBe(true);
   });
 

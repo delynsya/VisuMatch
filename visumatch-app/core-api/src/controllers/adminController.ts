@@ -9,6 +9,7 @@ import { AppError } from '../utils/errors.js';
 import { encrypt, maskApiKey } from '../utils/crypto.js';
 import { config } from '../config/env.js';
 import { createAssetSchema, updateAssetSchema, createApiKeySchema } from '../schemas/index.js';
+import { checkLlmHealth } from '../services/llmHealthService.js';
 
 // ==========================================
 // Internal Assets (Admin & Creator)
@@ -164,6 +165,11 @@ export async function deleteAssetHandler(request: FastifyRequest, reply: Fastify
 // ==========================================
 // API Configurations (Admin Only)
 // ==========================================
+
+export async function checkLlmHealthHandler(request: FastifyRequest, reply: FastifyReply) {
+  const result = await checkLlmHealth(request.log);
+  return reply.send(result);
+}
 
 export async function getApiKeysHandler(request: FastifyRequest, reply: FastifyReply) {
   const keys = await prisma.aPI_Configurations.findMany();

@@ -34,7 +34,7 @@ import {
   stripExternalText,
   visibleWarnings as toVisibleWarnings,
 } from '../../utils/externalText'
-import { describeBrollMatch } from '../../utils/brollMatch'
+import { describeBrollClip, describeBrollMatch } from '../../utils/brollMatch'
 
 const props = defineProps({
   activeTab: { type: String, default: 'ai' },
@@ -137,23 +137,26 @@ const aiClipThumb = (clip) => safeMediaUrl(clip.b_roll?.thumbnail_url)
 const aiClipTooltip = (clip) => {
   const broll = clip.b_roll
   if (!broll) return aiClipTitle(clip)
-  const match = describeBrollMatch(broll.search_query, broll.tags, broll.title)
+  const info = describeBrollClip(broll)
+  const badge = info.badge ? ` [${info.badge}]` : ''
   return [
-    `Keyword: ${broll.search_query || '—'}`,
+    `Keyword utama: ${info.keywordUtama || '—'}`,
+    `Query yang dipakai: ${info.queryDipakai || '—'}`,
+    `Tingkat kecocokan: ${info.level}${badge}`,
     `Judul asli: ${stripExternalText(broll.title, 160) || '—'}`,
     `Tags asli: ${stripExternalText(broll.tags, 200) || '—'}`,
-    `Cocok karena: ${match.matchedTags.length ? match.matchedTags.join(', ') : '—'}`,
-    `Jenis kecocokan: ${match.matchType}`,
+    `Cocok karena: ${info.cocokKarena}`,
   ].join('\n')
 }
 const searchItemTooltip = (item) => {
   const match = describeBrollMatch(props.searchQuery, item.tags, item.title)
+  const badge = match.matchLevel === 'langsung' ? '' : ` [tema terdekat]`
   return [
     `Keyword: ${props.searchQuery || '—'}`,
     `Judul asli: ${stripExternalText(item.title, 160) || '—'}`,
     `Tags asli: ${stripExternalText(Array.isArray(item.tags) ? item.tags.join(', ') : item.tags, 200) || '—'}`,
     `Cocok karena: ${match.matchedTags.length ? match.matchedTags.join(', ') : '—'}`,
-    `Jenis kecocokan: ${match.matchType}`,
+    `Tingkat kecocokan: ${match.matchLevel}${badge}`,
   ].join('\n')
 }
 

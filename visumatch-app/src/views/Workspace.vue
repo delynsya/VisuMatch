@@ -51,6 +51,7 @@ import {
   MIN_TRANSITION_DURATION,
   resolveTransitionPreset,
 } from '../utils/transitions'
+import { buildThemeSession, reusableTheme } from '../utils/brollTheme'
 
 const route = useRoute()
 const router = useRouter()
@@ -129,6 +130,12 @@ const brollRangeEnd = ref(60)
 const brollMaxClips = ref(12)
 const brollMinClipDuration = ref(3)
 const brollMaxClipDuration = ref(6)
+// B6: "complete" fills every segment (theme fallback when needed); "precision"
+// leaves a segment empty instead of showing a mismatched clip.
+const brollMode = ref('complete')
+// When true the next generate asks for a brand-new global theme instead of
+// reusing the one stored for this audio window.
+const brollForceNewTheme = ref(false)
 const brollAppend = ref(false)
 const brollAnalysis = ref(null)
 const brollWarnings = ref([])
@@ -206,8 +213,10 @@ const {
   copyClipSettings,
   brollSession,
   subtitleSession,
+  brollTheme,
   dismissedAudioFingerprint,
   setBrollSession,
+  setBrollTheme,
   setSubtitleSession,
   setDismissedAudioFingerprint,
   flush: flushEditorState,
@@ -269,6 +278,13 @@ const showPipelineStatus = computed(() => pipelineStatus.value.status !== 'idle'
 // since the last generate/subtitle".
 const currentAudioFingerprint = computed(() =>
   audioWindowsFingerprint(generateAudioWindows.value),
+)
+// Reuse the stored global theme only for the exact same audio arrangement, and
+// only when the user has not asked for a new theme.
+const reusableBrollTheme = computed(() =>
+  reusableTheme(brollTheme.value, currentAudioFingerprint.value, {
+    forceNew: brollForceNewTheme.value,
+  }),
 )
 // No automatic action: the banner is purely informational until the user picks
 // an action. Hidden when there is no session (old projects) or when the user
@@ -822,6 +838,8 @@ const openBrollModal = () => {
   brollMaxClips.value = 12
   brollMinClipDuration.value = 3
   brollMaxClipDuration.value = 6
+  brollMode.value = 'complete'
+  brollForceNewTheme.value = false
   brollAppend.value = false
   brollDuration.value = Math.max(0, brollRangeEnd.value - brollRangeStart.value)
   brollAspectRatio.value =
@@ -897,6 +915,12 @@ const submitAutoBroll = async (strategy = 'auto') => {
   formData.append('minClipDuration', String(brollMinClipDuration.value || 3))
   formData.append('maxClipDuration', String(brollMaxClipDuration.value || 6))
   formData.append('strategy', strategy)
+  formData.append('mode', brollMode.value === 'precision' ? 'precision' : 'complete')
+  // Reuse the theme of this exact audio window unless the user asked for a new
+  // one or the audio arrangement changed.
+  if (reusableBrollTheme.value) {
+    formData.append('fixedVisualTheme', reusableBrollTheme.value)
+  }
   if (brollFile.value) {
     // A file picked in the dialog is analysed in full; timeline windows do not
     // apply to a different source file.
@@ -945,6 +969,18 @@ const submitAutoBroll = async (strategy = 'auto') => {
             },
             api,
           )
+          // Remember the global theme for this audio window so the next
+          // generate on the same range keeps the same visual theme.
+          const themeSession = buildThemeSession({
+            theme: res.analysis?.visual_theme,
+            fingerprint: requestFingerprint,
+            windows: requestWindows,
+            createdAt: Date.now(),
+          })
+          if (themeSession) setBrollTheme(themeSession, api)
+          // The new theme is now the stored one, so a following generate reuses
+          // it instead of generating yet another theme.
+          brollForceNewTheme.value = false
         }
         showToast('B-Roll AI berhasil disinkronkan ke timeline', 'success')
         finish()
@@ -2741,6 +2777,9 @@ onUnmounted(() => {
       :max-clips="brollMaxClips"
       :min-clip-duration="brollMinClipDuration"
       :max-clip-duration="brollMaxClipDuration"
+      :mode="brollMode"
+      :reusable-theme="reusableBrollTheme"
+      :force-new-theme="brollForceNewTheme"
       :conflict="brollConflict"
       :undo-token="brollUndoToken"
       :is-undoing="isUndoingBroll"
@@ -2769,6 +2808,8 @@ onUnmounted(() => {
       @update:maxClips="brollMaxClips = $event"
       @update:minClipDuration="brollMinClipDuration = $event"
       @update:maxClipDuration="brollMaxClipDuration = $event"
+      @update:mode="brollMode = $event"
+      @update:forceNewTheme="brollForceNewTheme = $event"
       @file-selected="brollFile = $event"
       @clear-file="brollFile = null"
     />

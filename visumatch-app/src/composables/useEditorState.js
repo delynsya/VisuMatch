@@ -88,6 +88,9 @@ export function useEditorState() {
   // no STATE_VERSION bump), so old projects without them simply have no banner.
   const brollSession = ref(null)
   const subtitleSession = ref(null)
+  // Global B-roll visual theme bound to the audio-window fingerprint, so a
+  // second generate on the same audio reuses the same theme (no schema change).
+  const brollTheme = ref(null)
   const dismissedAudioFingerprint = ref(null)
   let currentProjectId = null
   let currentMediaId = null
@@ -279,6 +282,12 @@ export function useEditorState() {
       state.subtitleSession && typeof state.subtitleSession === 'object'
         ? { ...state.subtitleSession }
         : null
+    brollTheme.value =
+      state.brollTheme &&
+      typeof state.brollTheme === 'object' &&
+      typeof state.brollTheme.theme === 'string'
+        ? { ...state.brollTheme }
+        : null
     dismissedAudioFingerprint.value =
       typeof state.dismissedAudioFingerprint === 'string'
         ? state.dismissedAudioFingerprint
@@ -312,11 +321,18 @@ export function useEditorState() {
     transitions: transitions.value,
     brollSession: brollSession.value,
     subtitleSession: subtitleSession.value,
+    brollTheme: brollTheme.value,
     dismissedAudioFingerprint: dismissedAudioFingerprint.value,
   })
 
   const setBrollSession = (session, api) => {
     brollSession.value =
+      session && typeof session === 'object' ? { ...session } : null
+    schedulePersist(api)
+  }
+
+  const setBrollTheme = (session, api) => {
+    brollTheme.value =
       session && typeof session === 'object' ? { ...session } : null
     schedulePersist(api)
   }
@@ -801,8 +817,10 @@ export function useEditorState() {
     audioClipAt,
     brollSession,
     subtitleSession,
+    brollTheme,
     dismissedAudioFingerprint,
     setBrollSession,
+    setBrollTheme,
     setSubtitleSession,
     setDismissedAudioFingerprint,
     flush,

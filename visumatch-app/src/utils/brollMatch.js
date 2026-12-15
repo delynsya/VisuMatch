@@ -15,7 +15,32 @@ const GENERIC_TOKENS = new Set([
   'technology', 'entertainment', 'hobby', 'indoors', 'outdoor', 'fun', 'light',
   'lights', 'color', 'colorful', 'blur', 'bokeh', 'slow', 'modern', 'concept',
   'design', 'style', 'template', 'wallpaper', 'beautiful', 'hd', '4k', 'scene',
-  'sequence',
+  'sequence', 'wide', 'aerial', 'angle', 'view', 'hour', 'golden', 'blue',
+  'backlit', 'candid', 'woman', 'women', 'man', 'men', 'girl', 'boy', 'guy',
+  'person', 'people', 'crowd', 'street', 'city', 'night', 'day', 'life',
+  'morning', 'evening', 'afternoon', 'dusk', 'dawn', 'twilight', 'midnight',
+  'noon', 'today', 'tonight', 'yesterday',
+])
+
+// Verbs/adverbs that describe the action rather than the subject. Mirrors the
+// backend so the UI level always agrees with the selection rule.
+const ACTION_TOKENS = new Set([
+  'holding', 'walking', 'looking', 'opening', 'laughing', 'hugging', 'dancing',
+  'driving', 'playing', 'running', 'sitting', 'standing', 'smiling', 'packing',
+  'scolding', 'waiting', 'talking', 'eating', 'drinking', 'riding', 'flying',
+  'swimming', 'jumping', 'working', 'typing', 'reading', 'singing', 'alone',
+])
+
+const MIN_ACCEPT_SCORE = 0.6
+const MIN_SUBJECT_CORE_MATCHES = 2
+
+const SUBJECT_FILLER_TOKENS = new Set([
+  'young', 'old', 'little', 'big', 'small', 'tall', 'short', 'cute', 'funny',
+  'beautiful', 'pretty', 'happy', 'sad', 'angry', 'jealous', 'playful',
+  'playfully', 'calm', 'quiet', 'loud', 'bright', 'dark', 'warm', 'cold',
+  'red', 'green', 'white', 'black', 'yellow', 'pink', 'purple', 'orange',
+  'random', 'slowly', 'quickly', 'gently', 'softly', 'warm', 'soft', 'cozy',
+  'moody', 'cinematic', 'dramatic',
 ])
 
 const GAMEPLAY_SIGNALS = new Set([
@@ -63,9 +88,48 @@ function tagList(tags) {
     .filter(Boolean)
 }
 
+export const MATCH_LEVELS = Object.freeze({
+  DIRECT: 'langsung',
+  GENERAL: 'umum',
+  METAPHOR: 'metafora',
+  MOOD: 'mood',
+})
+
+export const NEAREST_THEME_BADGE = 'tema terdekat'
+
+const GENERIC_WEIGHT = 0.25
+const CORE_WEIGHT = 1
+
+/** Weighted coverage of the query tokens, mirroring the backend score. */
+function weightedCoverage(keywordTokens, tagTokenSet) {
+  let total = 0
+  let matched = 0
+  for (const token of keywordTokens) {
+    const weight = GENERIC_TOKENS.has(token) ? GENERIC_WEIGHT : CORE_WEIGHT
+    total += weight
+    if (tagTokenSet.has(token)) matched += weight
+  }
+  return total > 0 ? matched / total : 0
+}
+
+function mainSubjectOf(keywordTokens) {
+  const core = keywordTokens.filter((token) => !GENERIC_TOKENS.has(token))
+  const subject = core.find(
+    (token) => !ACTION_TOKENS.has(token) && !SUBJECT_FILLER_TOKENS.has(token),
+  )
+  return subject || ''
+}
+
 /**
  * Explain why a clip was chosen for a keyword.
- * Returns { matchType: 'langsung' | 'tema terdekat', matchedTags, keyword }.
+ *
+ * `matchLevel` is derived from the stored keyword/tags (the backend does not
+ * persist the candidate tier), using the same rule as the server: a direct
+ * match needs the main subject in the tags AND either a score >= 0.6 or two
+ * core-token matches. Generic words (woman, street, night, ...) never satisfy
+ * the subject requirement.
+ *
+ * Returns { matchType, matchLevel, matchedTags, keyword, mainSubject, subjectPresent }.
  */
 export function describeBrollMatch(keyword, tags, title = '') {
   const keywordTokens = tokenizeBrollText(keyword)
@@ -77,6 +141,9 @@ export function describeBrollMatch(keyword, tags, title = '') {
 
   const coreTokens = keywordTokens.filter((token) => !GENERIC_TOKENS.has(token))
   const matchedCore = coreTokens.filter((token) => tagTokenSet.has(token))
+  const matchedGeneric = keywordTokens.filter(
+    (token) => GENERIC_TOKENS.has(token) && tagTokenSet.has(token),
+  )
   const matchedTags = []
   if (matchedCore.length > 0) {
     for (const tag of tagList(tags)) {
@@ -87,19 +154,71 @@ export function describeBrollMatch(keyword, tags, title = '') {
     }
   }
 
-  if (matchedCore.length > 0) {
-    return { matchType: 'langsung', matchedTags, keyword }
+  const mainSubject = mainSubjectOf(keywordTokens)
+  const subjectPresent = Boolean(mainSubject) && tagTokenSet.has(mainSubject)
+  const score = weightedCoverage(keywordTokens, tagTokenSet)
+  const direct =
+    coreTokens.length > 0 &&
+    subjectPresent &&
+    (score >= MIN_ACCEPT_SCORE || matchedCore.length >= MIN_SUBJECT_CORE_MATCHES)
+
+  let matchLevel
+  if (direct) {
+    matchLevel = MATCH_LEVELS.DIRECT
+  } else {
+    const signals = new Set()
+    for (const tag of tagTexts) {
+      for (const token of tokenizeBrollText(tag)) {
+        if (GAMEPLAY_SIGNALS.has(token)) signals.add(token)
+      }
+    }
+    if (signals.size >= 2) matchLevel = MATCH_LEVELS.METAPHOR
+    else if (matchedGeneric.length > 0) matchLevel = MATCH_LEVELS.GENERAL
+    else matchLevel = MATCH_LEVELS.MOOD
   }
 
-  const signals = new Set()
-  for (const tag of tagTexts) {
-    for (const token of tokenizeBrollText(tag)) {
-      if (GAMEPLAY_SIGNALS.has(token)) signals.add(token)
-    }
-  }
   return {
-    matchType: signals.size >= 2 ? 'tema terdekat' : 'tema terdekat',
+    matchType: matchLevel === MATCH_LEVELS.DIRECT ? 'langsung' : NEAREST_THEME_BADGE,
+    matchLevel,
     matchedTags,
     keyword,
+    mainSubject,
+    subjectPresent,
+    score: Math.round(score * 1000) / 1000,
+  }
+}
+
+/**
+ * The badge text a clip must show when its match is not direct. Returns an
+ * empty string only for a direct match, so callers can render `v-if="badge"`.
+ */
+export function nearestThemeBadge(match) {
+  if (!match || match.matchLevel === MATCH_LEVELS.DIRECT) return ''
+  return NEAREST_THEME_BADGE
+}
+
+/**
+ * Single source of truth for the transparency UI (properties panel + tooltip).
+ *
+ * A clip filled from the song's global theme is stored with
+ * `origin === 'auto_theme'`; it is always a nearest-theme clip, even when its
+ * own tags happen to match the theme query it was searched with.
+ */
+export function describeBrollClip(broll) {
+  const query = String(broll?.search_query || '').trim()
+  const match = describeBrollMatch(query, broll?.tags, broll?.title)
+  const fromTheme = String(broll?.origin || '').toLowerCase() === 'auto_theme'
+  const level = fromTheme ? MATCH_LEVELS.GENERAL : match.matchLevel
+  const badge = fromTheme || level !== MATCH_LEVELS.DIRECT ? NEAREST_THEME_BADGE : ''
+  return {
+    keywordUtama: query,
+    queryDipakai: query,
+    level,
+    matchType: badge ? NEAREST_THEME_BADGE : 'langsung',
+    badge,
+    matchedTags: match.matchedTags,
+    mainSubject: match.mainSubject,
+    fromTheme,
+    cocokKarena: match.matchedTags.length ? match.matchedTags.join(', ') : '—',
   }
 }

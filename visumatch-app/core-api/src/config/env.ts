@@ -128,6 +128,9 @@ export const config = {
   // Auto-generated B-roll may reuse the same clip at most this many times.
   // Manual clips added by the user are never limited or counted.
   brollAutoMaxReuse: positiveInt(process.env.BROLL_AUTO_MAX_REUSE, 2),
+  // Optional audio fingerprinting (AudD) is OFF by default: the title must come
+  // from the user's own ID3 tags or file name, never from a third-party catalog.
+  brollFingerprintEnabled: process.env.BROLL_FINGERPRINT_ENABLED === 'true',
 
   // Auto-generate only: allow Wikimedia/Internet Archive as sources. Turning
   // this off affects auto-generate ONLY; manual search and /search keep using

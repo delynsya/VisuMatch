@@ -26,6 +26,9 @@ const props = defineProps({
   maxClips: { type: Number, default: 12 },
   minClipDuration: { type: Number, default: 3 },
   maxClipDuration: { type: Number, default: 6 },
+  mode: { type: String, default: 'complete' },
+  reusableTheme: { type: String, default: '' },
+  forceNewTheme: { type: Boolean, default: false },
   conflict: { type: String, default: '' },
   undoToken: { type: String, default: null },
   isUndoing: { type: Boolean, default: false },
@@ -51,6 +54,8 @@ const emit = defineEmits([
   'update:maxClips',
   'update:minClipDuration',
   'update:maxClipDuration',
+  'update:mode',
+  'update:forceNewTheme',
   'file-selected',
   'clear-file',
   'generate-next',
@@ -311,6 +316,82 @@ const onFileChange = (event) => {
           </div>
 
           <div class="rounded-card border border-edge bg-raise/50 p-3">
+            <div class="mb-2 flex items-center justify-between gap-2">
+              <span class="text-[11px] font-semibold uppercase tracking-wide text-mist">
+                Tema visual lagu
+              </span>
+              <span
+                class="rounded-chip border px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide"
+                :class="
+                  reusableTheme
+                    ? 'border-moss/50 bg-moss/10 text-moss'
+                    : 'border-ochre/50 bg-ochre/10 text-ochre'
+                "
+              >
+                {{ reusableTheme ? 'dipakai ulang' : 'tema baru' }}
+              </span>
+            </div>
+            <p class="break-words text-[11px] leading-relaxed text-ink">
+              {{ reusableTheme || 'Belum ada tema untuk susunan audio ini.' }}
+            </p>
+            <p class="mt-1 text-[10px] leading-relaxed text-mist">
+              Tema yang sama dipakai ulang saat generate pada rentang audio yang sama.
+              Tema diperbarui otomatis bila audio di-trim/di-split, atau saat Anda memilih
+              "Buat tema baru".
+            </p>
+            <button
+              type="button"
+              class="mt-2 h-8 rounded-chip border border-edge bg-panel px-2 text-[10px] font-medium text-ink transition-colors hover:bg-edge disabled:opacity-50"
+              :disabled="isGenerating || forceNewTheme"
+              @click="emit('update:forceNewTheme', true)"
+            >
+              {{ forceNewTheme ? 'Tema baru akan dibuat' : 'Buat tema baru' }}
+            </button>
+          </div>
+
+          <div class="rounded-card border border-edge bg-raise/50 p-3">
+            <span class="mb-2 block text-[11px] font-semibold uppercase tracking-wide text-mist">
+              Mode pemilihan klip
+            </span>
+            <div class="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                class="rounded-chip border px-2 py-1.5 text-left text-[11px] transition-colors"
+                :class="
+                  mode === 'complete'
+                    ? 'border-brand bg-brand/15 text-ink'
+                    : 'border-edge bg-panel text-mist hover:bg-edge'
+                "
+                :disabled="isGenerating"
+                @click="emit('update:mode', 'complete')"
+              >
+                <span class="block font-semibold">Lengkap</span>
+                <span class="block text-[10px] leading-snug text-mist">
+                  Semua segmen terisi. Bila tidak ada klip yang cocok, dipakai klip netral
+                  bertanda "tema terdekat".
+                </span>
+              </button>
+              <button
+                type="button"
+                class="rounded-chip border px-2 py-1.5 text-left text-[11px] transition-colors"
+                :class="
+                  mode === 'precision'
+                    ? 'border-brand bg-brand/15 text-ink'
+                    : 'border-edge bg-panel text-mist hover:bg-edge'
+                "
+                :disabled="isGenerating"
+                @click="emit('update:mode', 'precision')"
+              >
+                <span class="block font-semibold">Presisi tinggi</span>
+                <span class="block text-[10px] leading-snug text-mist">
+                  Hanya klip yang subjek utamanya cocok. Segmen lain dikosongkan agar
+                  tidak ada klip yang salah.
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div class="rounded-card border border-edge bg-raise/50 p-3">
             <div class="mb-2 flex items-center justify-between">
               <span class="text-[11px] font-semibold uppercase tracking-wide text-mist">
                 Rentang generate (waktu timeline)
@@ -506,10 +587,10 @@ const onFileChange = (event) => {
                   {{ analysis.keyword_source === 'gemini' ? 'Gemini' : 'Mode cadangan' }}
                 </span>
                 <span
-                  v-if="analysis.keyword_source !== 'gemini' && analysis.fallback_reason"
+                  v-if="analysis.keyword_source !== 'gemini' && (analysis.fallback_label || analysis.fallback_reason)"
                   class="break-words text-[10px] text-mist/80"
                 >
-                  ({{ analysis.fallback_reason }})
+                  ({{ analysis.fallback_label || analysis.fallback_reason }})
                 </span>
               </p>
             </div>
@@ -518,6 +599,13 @@ const onFileChange = (event) => {
               <div class="min-w-0">
                 <span class="block text-[10px] text-mist">Lagu terdeteksi</span>
                 <span class="break-words font-medium text-ink">{{ analysis.song_title }}</span>
+                <span
+                  v-if="analysis.title_detected_automatically"
+                  class="ml-1 rounded-chip border border-brand/40 bg-brand/15 px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide text-brand"
+                  title="Judul dibaca dari tag ID3 atau nama file; bisa diubah lewat kolom judul/suasana."
+                >
+                  terdeteksi otomatis
+                </span>
               </div>
               <div class="min-w-0">
                 <span class="block text-[10px] text-mist">Artis / Genre</span>
@@ -538,7 +626,10 @@ const onFileChange = (event) => {
             </div>
 
             <div class="font-mono text-[10px] leading-relaxed text-mist">
-              {{ analysis.segments?.length || 0 }} segmen • sumber {{ analysis.context_source }} •
+              {{ analysis.segments?.length || 0 }} segmen · mode
+              {{ analysis.mode === 'precision' ? 'Presisi' : 'Lengkap' }} · tema
+              "{{ analysis.visual_theme || '—' }}"{{ analysis.theme_reused ? ' (dipakai ulang)' : '' }} ·
+              sumber {{ analysis.context_source }} •
               STT: {{ analysis.transcription?.used ? 'dipakai' : (analysis.transcription?.reason || 'tidak ada') }}
             </div>
             <div
@@ -565,6 +656,28 @@ const onFileChange = (event) => {
               >
                 {{ segment.mood }} · {{ segment.start }}–{{ segment.end }}s
               </span>
+            </div>
+
+            <div
+              v-if="analysis.near_theme_segments && analysis.near_theme_segments.length"
+              class="space-y-1 rounded-chip border border-ochre/40 bg-ochre/10 p-2 text-[11px] leading-relaxed text-ochre"
+            >
+              <p class="font-semibold">
+                {{ analysis.near_theme_segments.length }} segmen memakai klip netral
+                (tema terdekat):
+              </p>
+              <p
+                v-for="(segment, index) in analysis.near_theme_segments"
+                :key="`near-${index}`"
+                class="break-words"
+              >
+                <span class="rounded-chip border border-ochre/50 bg-ochre/15 px-1 py-0.5 text-[9px] font-medium uppercase">
+                  tema terdekat
+                </span>
+                {{ formatMmss(segment.start) }}–{{ formatMmss(segment.end) }} ·
+                "{{ segment.keyword }}" tidak cocok (subjek: {{ segment.subject || '—' }}),
+                dipakai "{{ segment.query }}"
+              </p>
             </div>
 
             <div

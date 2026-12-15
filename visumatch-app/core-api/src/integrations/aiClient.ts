@@ -61,6 +61,12 @@ export interface AudioContextRequest {
   max_clips?: number;
   min_clip_duration?: number;
   max_clip_duration?: number;
+  title_source?: string | null;
+  title_is_confident?: boolean | null;
+  audio_tempo_bpm?: number | null;
+  audio_energy?: number | null;
+  avoid_queries?: string[];
+  fixed_visual_theme?: string | null;
 }
 
 export interface AudioContextSegment {
@@ -68,6 +74,7 @@ export interface AudioContextSegment {
   end: number;
   search_query: string;
   keywords?: string[];
+  backup_keywords?: string[];
   mood: string;
   reason: string;
 }
@@ -76,7 +83,11 @@ export interface AudioContextResponse {
   source: 'llm' | 'fallback';
   keyword_source?: 'gemini' | 'fallback';
   fallback_reason?: string | null;
+  fallback_category?: string | null;
   overall_mood: string;
+  visual_theme?: string | null;
+  theme_reused?: boolean;
+  queries_deduplicated?: number;
   bpm_estimate: number;
   segments: AudioContextSegment[];
 }
@@ -94,6 +105,13 @@ export interface SubtitleRefineResponse {
   translated: boolean;
   fallback_reason?: string | null;
   lines: { start: number; end: number; text: string; type: 'lyric' | 'instrument' }[];
+}
+
+export interface LlmCheckResponse {
+  llm_model?: string | null;
+  llm_model_status?: string | null;
+  llm_model_message?: string | null;
+  llm_model_checked_at?: string | null;
 }
 
 export class AIClient {
@@ -233,6 +251,23 @@ export class AIClient {
       this.cachedWhisperInfo = { model: 'unknown', computeType: 'unknown', wordTimestamps: true };
     }
     return this.cachedWhisperInfo;
+  }
+
+  /**
+   * Lightweight Gemini model validation via POST /v1/llm/check. The key is
+   * sent only as a per-request header (never stored in ai-service) and the
+   * endpoint uses models.get, so no generate quota is spent.
+   */
+  async checkLlmModel(llmApiKey: string, timeoutMs = 10000): Promise<LlmCheckResponse> {
+    const res = await this.client.post<LlmCheckResponse>(
+      '/v1/llm/check',
+      {},
+      {
+        headers: { 'X-LLM-Api-Key': llmApiKey },
+        timeout: timeoutMs,
+      },
+    );
+    return res.data;
   }
 
   async extractKeywords(

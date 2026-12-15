@@ -79,6 +79,7 @@ import {
   deleteAssetHandler,
   getApiKeysHandler,
   createApiKeyHandler,
+  checkLlmHealthHandler,
 } from '../controllers/adminController.js';
 import {
   getPlansHandler,
@@ -728,6 +729,7 @@ export async function appRoutes(app: FastifyInstance) {
   // Admin API Keys (Admin Only)
   app.get('/admin/api-keys', { preHandler: [authenticate, authorizeRole(['Admin'])] }, getApiKeysHandler);
   app.post('/admin/api-keys', { preHandler: [authenticate, authorizeRole(['Admin'])] }, createApiKeyHandler);
+  app.post('/admin/llm-check', { preHandler: [authenticate, authorizeRole(['Admin'])] }, checkLlmHealthHandler);
 
   // Multimodal Audio-Context B-Roll Matcher (Creator Only)
   registerAiBrollRoutes(app);

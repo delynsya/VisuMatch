@@ -97,9 +97,12 @@ interface BrollJobPayload {
   mediaId: number | null;
   mediaRelativePath?: string;
   mediaAbsolutePath?: string;
+  mediaFileName?: string;
   audioWindows?: AudioWindow[];
   contextHint: string;
   aspectRatio: string;
+  mode: 'complete' | 'precision';
+  fixedVisualTheme?: string;
   rangeStart: number;
   rangeEnd?: number;
   maxClips: number;
@@ -127,9 +130,11 @@ async function runBrollJob(job: BrollJob, payload: BrollJobPayload): Promise<voi
         mediaId: payload.mediaId,
         absoluteFilePath: payload.uploadedFile?.absolutePath ?? payload.mediaAbsolutePath,
         relativeFilePath: payload.uploadedFile?.relativePath ?? payload.mediaRelativePath,
-        originalFileName: payload.uploadedFile?.originalFileName,
+        originalFileName: payload.uploadedFile?.originalFileName ?? payload.mediaFileName,
         manualContextHint: payload.contextHint || undefined,
         aspectRatio: payload.aspectRatio,
+        mode: payload.mode,
+        fixedVisualTheme: payload.fixedVisualTheme,
         durationHint: payload.duration,
         language: payload.language,
         audioWindows: payload.audioWindows,
@@ -337,6 +342,19 @@ export async function autoBrollHandler(request: FastifyRequest, reply: FastifyRe
   );
   const append = parseBoolean(fields.append, false);
   const strategy = parseStrategy(fields.strategy, append);
+  // B6: selection policy. "complete" fills every segment (theme fallback when
+  // needed); "precision" leaves a segment empty rather than showing a mismatch.
+  const mode: 'complete' | 'precision' =
+    String(fields.mode || '').trim().toLowerCase() === 'precision'
+      ? 'precision'
+      : 'complete';
+  // Reused global theme for the same audio window (client stores it in the
+  // editor state). Bounded and optional; an empty value means "new theme".
+  const fixedVisualTheme = String(
+    fields.fixedVisualTheme ?? fields.fixed_visual_theme ?? '',
+  )
+    .trim()
+    .slice(0, 100);
 
   debugLog('auto-broll-request', 'received upload/fields', {
     projectId,
@@ -344,6 +362,7 @@ export async function autoBrollHandler(request: FastifyRequest, reply: FastifyRe
     fields,
     contextHint,
     aspectRatio,
+    mode,
     rangeStart,
     rangeEnd,
     maxClips,
@@ -423,9 +442,12 @@ export async function autoBrollHandler(request: FastifyRequest, reply: FastifyRe
     mediaAbsolutePath: media?.file_path
       ? path.resolve(config.storageRoot, media.file_path)
       : undefined,
+    mediaFileName: media?.file_name,
     audioWindows,
     contextHint: contextHint.trim(),
     aspectRatio,
+    mode,
+    fixedVisualTheme: fixedVisualTheme || undefined,
     rangeStart,
     rangeEnd,
     maxClips,

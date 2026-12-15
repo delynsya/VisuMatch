@@ -30,7 +30,7 @@ from app.schemas.api_models import (
     TranscribeResponse
 )
 from app.services.audio_context import build_fallback_plan
-from app.services.llm import GeminiLLMService
+from app.services.llm import GeminiLLMService, llm_error_category, llm_fallback_label
 from app.services import llm_health
 from app.services.nlp import clean_and_tokenize, extract_fallback_keywords
 from app.services.stt import (
@@ -341,6 +341,7 @@ async def audio_context_segments_endpoint(
     gemini_error_type: Optional[str] = None
     gemini_error_message: Optional[str] = None
     fallback_reason: Optional[str] = None
+    fallback_category: Optional[str] = None
 
     if key_present:
         gemini_called = True
@@ -361,6 +362,12 @@ async def audio_context_segments_endpoint(
                 max_clips=req.max_clips,
                 min_clip_duration=req.min_clip_duration,
                 max_clip_duration=req.max_clip_duration,
+                title_source=req.title_source,
+                title_is_confident=req.title_is_confident,
+                audio_tempo_bpm=req.audio_tempo_bpm,
+                audio_energy=req.audio_energy,
+                avoid_queries=req.avoid_queries,
+                fixed_visual_theme=req.fixed_visual_theme,
             )
             duration_ms = (time.perf_counter() - started) * 1000
             logger.info(
@@ -373,12 +380,16 @@ async def audio_context_segments_endpoint(
             )
             return AudioContextResponse(source="llm", keyword_source="gemini", **result)
         except Exception as exc:
-            # Any LLM failure (invalid key, wrong model, timeout, bad JSON) is
-            # degraded to the rule-based fallback so generation still works.
+            # Any LLM failure (invalid key, wrong model, busy, timeout, bad JSON)
+            # is degraded to the rule-based fallback so generation still works.
             gemini_result = "error"
             gemini_error_type = type(exc).__name__
             gemini_error_message = _short_error_message(exc)
-            fallback_reason = f"{gemini_error_type}: {gemini_error_message}"
+            # A short, stable category ("sibuk"/"kuota"/"jaringan"/"model tidak
+            # ditemukan") so the UI can explain the fallback clearly.
+            label = llm_fallback_label(exc)
+            fallback_category = llm_error_category(exc) or "api_error"
+            fallback_reason = f"{label}: {gemini_error_message}"
     else:
         fallback_reason = "Header X-LLM-Api-Key tidak ada"
 
@@ -395,6 +406,8 @@ async def audio_context_segments_endpoint(
         max_clips=req.max_clips,
         min_clip_duration=req.min_clip_duration,
         max_clip_duration=req.max_clip_duration,
+        avoid_queries=req.avoid_queries,
+        fixed_visual_theme=req.fixed_visual_theme,
     )
     duration_ms = (time.perf_counter() - started) * 1000
     logger.info(
@@ -414,5 +427,6 @@ async def audio_context_segments_endpoint(
         source="fallback",
         keyword_source="fallback",
         fallback_reason=fallback_reason,
+        fallback_category=fallback_category,
         **fallback,
     )

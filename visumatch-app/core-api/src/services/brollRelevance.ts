@@ -9,6 +9,9 @@ const STOPWORDS = new Set([
  * Generic words that appear in countless tags and therefore must not, on their
  * own, make a result relevant. They are counted with a low weight and can
  * never satisfy the "core topic" requirement.
+ *
+ * B4: broad setting/people words (woman, man, street, city, night, people) are
+ * generic too. A clip may contain them, but they cannot carry a match alone.
  */
 export const GENERIC_TOKENS = new Set([
   'playing', 'play', 'screen', 'computer', 'digital', 'background', 'video',
@@ -17,6 +20,40 @@ export const GENERIC_TOKENS = new Set([
   'lights', 'color', 'colorful', 'blur', 'bokeh', 'slow', 'modern', 'concept',
   'design', 'style', 'template', 'wallpaper', 'beautiful', 'hd', '4k', 'close',
   'up', 'scene', 'concept', 'sequence',
+  // Camera/style qualifiers used to keep queries unique. They describe how a
+  // clip is filmed, not what is in it, so they must not dilute a match.
+  'wide', 'aerial', 'angle', 'view', 'hour', 'golden', 'blue', 'backlit', 'candid',
+  'woman', 'women', 'man', 'men', 'girl', 'boy', 'guy', 'person', 'people',
+  'crowd', 'street', 'city', 'night', 'day', 'life',
+  // Time-of-day words describe "when", not "what", so they cannot be a subject.
+  'morning', 'evening', 'afternoon', 'dusk', 'dawn', 'twilight', 'midnight',
+  'noon', 'today', 'tonight', 'yesterday',
+]);
+
+/**
+ * Verbs that describe the action, not the subject. The main subject is the
+ * first non-generic token after these, so "woman holding shopping bags" is
+ * about "shopping bags", not the verb "holding".
+ */
+export const ACTION_TOKENS = new Set([
+  'holding', 'walking', 'looking', 'opening', 'laughing', 'hugging', 'dancing',
+  'driving', 'playing', 'running', 'sitting', 'standing', 'smiling', 'packing',
+  'scolding', 'waiting', 'talking', 'eating', 'drinking', 'riding', 'flying',
+  'swimming', 'jumping', 'working', 'typing', 'reading', 'singing', 'alone',
+]);
+
+/**
+ * Descriptive fillers (adjectives/adverbs) that qualify a subject but are not
+ * the subject itself. "young woman opening apartment door" is about the
+ * apartment door, not about "young".
+ */
+export const SUBJECT_FILLER_TOKENS = new Set([
+  'young', 'old', 'little', 'big', 'small', 'tall', 'short', 'cute', 'funny',
+  'beautiful', 'pretty', 'happy', 'sad', 'angry', 'jealous', 'playful',
+  'playfully', 'calm', 'quiet', 'loud', 'bright', 'dark', 'warm', 'cold',
+  'red', 'green', 'white', 'black', 'yellow', 'pink', 'purple', 'orange',
+  'random', 'slowly', 'quickly', 'gently', 'softly', 'warm', 'soft', 'cozy',
+  'moody', 'cinematic', 'dramatic',
 ]);
 
 const GENERIC_WEIGHT = 0.25;
@@ -24,6 +61,16 @@ const CORE_WEIGHT = 1;
 
 export const MIN_RELEVANCE_SCORE = 0.2;
 export const MIN_ACCEPTABLE_SCORE = 0.08;
+
+/**
+ * B4 acceptance threshold derived from the test projects: a clear mismatch has
+ * no main subject in the tags and a relevance score of 0.4-0.5, while a good
+ * match has the main subject and a score of at least 0.6. A clip is accepted
+ * only when the main subject is present AND (score >= 0.6 OR two core tokens
+ * match). Generic words never satisfy the subject requirement.
+ */
+export const MIN_ACCEPT_SCORE = 0.6;
+export const MIN_SUBJECT_CORE_MATCHES = 2;
 
 /**
  * Acceptance rules for stock results. A result is only kept when it has a
@@ -193,6 +240,22 @@ export interface RelevanceAssessment {
   exactMatches: number;
   variantMatches: number;
   coverage: number;
+  /** The most distinctive (non-generic, non-action) word of the query. */
+  mainSubject: string;
+  /** Whether the main subject actually appears in the clip tags/title. */
+  subjectPresent: boolean;
+}
+
+/**
+ * Pick the main subject of a query: the first meaningful word that is not a
+ * generic setting/people word and not a bare action verb.
+ */
+export function mainSubjectOf(query: string): string {
+  const tokens = tokenize(query).filter((token) => !GENERIC_TOKENS.has(token));
+  const subject = tokens.find(
+    (token) => !ACTION_TOKENS.has(token) && !SUBJECT_FILLER_TOKENS.has(token),
+  );
+  return subject || '';
 }
 
 function textsFor(result: RelevanceTarget): string[] {
@@ -244,6 +307,8 @@ export function assessBrollRelevance(
     exactMatches: 0,
     variantMatches: 0,
     coverage: 0,
+    mainSubject: '',
+    subjectPresent: false,
   };
   if (tokens.length === 0) return empty;
   if (matchesNegative(texts, options.negatives || [])) return empty;
@@ -298,21 +363,36 @@ export function assessBrollRelevance(
   const coverage = weightedTotal > 0 ? weightedMatched / weightedTotal : 0;
   const matched = exact + variant;
 
+  // B4: the main subject must actually appear in the clip tags/title. Generic
+  // words (woman, street, night, ...) are filtered out of the subject, so they
+  // can never satisfy this requirement on their own.
+  const mainSubject = mainSubjectOf(query);
+  let subjectStrength = 0;
+  if (mainSubject) {
+    if (tagTokens.has(mainSubject)) {
+      subjectStrength = 1;
+    } else if (Array.from(tokenForms(mainSubject)).some((form) => tagForms.has(form))) {
+      subjectStrength = 0.85;
+    }
+  }
+  const subjectPresent = subjectStrength > 0;
+
+  const score = Math.min(1, coverage);
   let relevant = false;
   if (coreTokens.length === 0) {
     // A query made only of generic words has no core topic to match, so it can
     // never make a result relevant on its own.
     relevant = false;
-  } else if (tokens.length === 1) {
-    relevant = exact >= 1 || variant >= 1;
+  } else if (!subjectPresent) {
+    relevant = false;
   } else if (phraseMatch) {
     relevant = true;
+  } else if (score >= MIN_ACCEPT_SCORE) {
+    relevant = true;
   } else {
-    const requiredCore = coreTokens.length >= 2 ? 2 : 1;
-    relevant = coreMatched >= requiredCore;
+    relevant = coreMatched >= MIN_SUBJECT_CORE_MATCHES;
   }
 
-  const score = Math.min(1, coverage);
   return {
     relevant,
     score,
@@ -322,6 +402,8 @@ export function assessBrollRelevance(
     exactMatches: exact,
     variantMatches: variant,
     coverage,
+    mainSubject,
+    subjectPresent,
   };
 }
 

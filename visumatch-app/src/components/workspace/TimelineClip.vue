@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Film } from 'lucide-vue-next'
+import { describeBrollClip } from '../../utils/brollMatch'
 
 const props = defineProps({
   clip: { type: Object, required: true },
@@ -65,14 +66,24 @@ const fadeOutPx = computed(
 const isInternal = computed(() => Boolean(props.clip.asset_id))
 
 const title = computed(() => {
+  const clip = props.clip
+  const range = `(${clip.start_pos}s - ${clip.end_pos}s)`
+  if (clip.b_roll) {
+    const info = describeBrollClip(clip.b_roll)
+    const badge = info.badge ? ` [${info.badge}]` : ''
+    return [
+      `${info.keywordUtama || 'Klip B-Roll'} ${range}`,
+      `Keyword utama: ${info.keywordUtama || '—'}`,
+      `Query yang dipakai: ${info.queryDipakai || '—'}`,
+      `Tingkat kecocokan: ${info.level}${badge}`,
+      `Cocok karena: ${info.cocokKarena}`,
+    ].join('\n')
+  }
   const name =
-    props.clip.b_roll?.search_query ||
-    props.clip.user_clip?.display_name ||
-    props.clip.asset?.title ||
+    clip.user_clip?.display_name ||
+    clip.asset?.title ||
     'Klip B-Roll'
-  const tags = props.clip.b_roll?.tags
-  const tagLine = tags ? `\nTags: ${tags}` : ''
-  return `${name} (${props.clip.start_pos}s - ${props.clip.end_pos}s)${tagLine}`
+  return `${name} ${range}`
 })
 
 const snap = (value) => {

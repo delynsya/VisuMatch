@@ -8,6 +8,8 @@ The fallback still understands song titles / context hints such as
 import logging
 from typing import Dict, List, Optional
 
+from app.services.llm import ensure_unique_queries
+
 logger = logging.getLogger("ai_service.audio_context")
 
 MOOD_RULES = [
@@ -75,13 +77,15 @@ MOOD_RULES = [
 ]
 
 # Neutral fallback only. Deliberately avoids nature/landscape so an unknown
-# title never silently turns into beaches, mountains or forests.
+# title never silently turns into beaches, mountains or forests. Every query
+# still names a concrete filmable subject (the matcher rejects generic-only
+# queries).
 DEFAULT_QUERIES = [
-    "cinematic city street",
-    "urban lifestyle cinematic",
-    "abstract light bokeh",
-    "slow motion lights",
-    "cinematic b roll",
+    "hands typing laptop close up",
+    "coffee cup table morning",
+    "person walking crosswalk",
+    "bicycle wheel motion",
+    "window curtain daylight",
 ]
 
 # Explicit visual themes that win over generic mood when the title clearly
@@ -218,6 +222,9 @@ def build_window_plan(
                 "end": round(stop, 2),
                 "search_query": queries[index % len(queries)] if queries else "cinematic b roll",
                 "keywords": list(queries[:6]),
+                "backup_keywords": [
+                    query for query in queries if query != queries[index % len(queries)]
+                ][:4],
                 "mood": mood,
                 "reason": reason,
             }
@@ -241,18 +248,25 @@ def build_fallback_plan(
     max_clips: int = 12,
     min_clip_duration: float = 3.0,
     max_clip_duration: float = 6.0,
+    avoid_queries: Optional[List[str]] = None,
+    fixed_visual_theme: Optional[str] = None,
 ) -> Dict:
     text = _combined_text(song_title, artist, genre, context_hint, transcript)
     title_text = " ".join(
         [p for p in [song_title, artist, genre, context_hint] if p]
     ).lower()
 
+    fixed_theme = " ".join(str(fixed_visual_theme or "").split())[:100] or None
+
     profile = detect_mood(text, mood_hint)
     theme = detect_theme(title_text) or detect_theme(text)
 
     # Title theme first, then mood, then neutral defaults (never nature by accident).
-    if theme:
-        queries: List[str] = list(theme["queries"])
+    if fixed_theme:
+        # A reused theme must survive a Gemini fallback, so it leads the queries.
+        queries: List[str] = [fixed_theme] + list(DEFAULT_QUERIES)
+    elif theme:
+        queries = list(theme["queries"])
     elif profile["mood"] != "neutral":
         queries = list(profile["queries"])
     else:
@@ -291,18 +305,32 @@ def build_fallback_plan(
         max_len=max_clip_duration,
     )
 
+    # The heuristic plan cycles a short list, so the same query can repeat inside
+    # one generation. Guarantee uniqueness (and avoid a previous generation's
+    # queries) without leaving the theme.
+    deduplicated = ensure_unique_queries(segments, avoid_queries)
+
+    visual_theme = fixed_theme or (
+        f"{theme['theme']} scene" if theme else (queries[0] if queries else None)
+    )
+
     logger.debug(
-        "heuristic window plan: window=%.2f-%.2f max_clips=%s clip_len=%.1f-%.1f -> %s segments",
+        "heuristic window plan: window=%.2f-%.2f max_clips=%s clip_len=%.1f-%.1f -> %s segments "
+        "deduplicated=%s",
         start,
         end,
         max_clips,
         min_clip_duration,
         max_clip_duration,
         len(segments),
+        deduplicated,
     )
 
     return {
         "overall_mood": profile["mood"],
+        "visual_theme": visual_theme,
+        "theme_reused": bool(fixed_theme),
+        "queries_deduplicated": deduplicated,
         "bpm_estimate": profile["bpm"],
         "segments": segments,
     }

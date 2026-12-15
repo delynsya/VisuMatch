@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from abc import ABC, abstractmethod
 from typing import List, Optional
 from google import genai
@@ -116,6 +117,41 @@ def _audio_context_timeout(transcript_len: int) -> float:
     return max(base, min(cap, scaled))
 
 
+# Categories that are worth retrying with a backoff. A missing model or an
+# invalid key will never succeed on a second attempt, so they fail fast.
+RETRYABLE_LLM_CATEGORIES = frozenset({"busy", "quota", "network", "slow_response"})
+
+# Human-readable, stable reason shown to the user when the LLM is skipped.
+LLM_FALLBACK_LABELS = {
+    "busy": "sibuk",
+    "quota": "kuota",
+    "network": "jaringan",
+    "model_not_found": "model tidak ditemukan",
+    "invalid_key": "API key tidak valid",
+    "slow_response": "waktu habis",
+}
+
+
+def llm_error_category(exc: Exception) -> str:
+    """Extract the provider category from a ServiceException (detail payload)."""
+    category = getattr(exc, "category", None)
+    if not category:
+        detail = getattr(exc, "detail", None)
+        if isinstance(detail, dict):
+            category = detail.get("error", {}).get("category")
+    return str(category or "").lower()
+
+
+def is_retryable_llm_error(exc: Exception) -> bool:
+    """True when a provider error is transient and worth another attempt."""
+    return llm_error_category(exc) in RETRYABLE_LLM_CATEGORIES
+
+
+def llm_fallback_label(exc: Exception) -> str:
+    """A short Indonesian category for the fallback reason shown in the UI."""
+    return LLM_FALLBACK_LABELS.get(llm_error_category(exc), "gangguan provider")
+
+
 class GeminiLLMService(BaseLLMService):
     async def _generate_content_async(self, api_key: str, prompt: str, timeout: Optional[float] = None) -> str:
         model = settings.LLM_MODEL
@@ -174,6 +210,25 @@ class GeminiLLMService(BaseLLMService):
                 raise LLMUnavailableException(
                     f"Gemini API quota/rate limit (code={code}): {' '.join(message.split())[:200]}",
                     category="quota",
+                )
+            # The model can be temporarily overloaded ("high demand"). This is
+            # transient, so it is surfaced as `busy` and retried with a backoff.
+            if (
+                code in (503, 529)
+                or status_text in ("UNAVAILABLE", "SERVICE_UNAVAILABLE", "OVERLOADED")
+                or "high demand" in error_msg
+                or "overloaded" in error_msg
+                or "try again later" in error_msg
+            ):
+                logger.warning(
+                    "LLM request category=busy code=%s status=%s model=%s",
+                    code,
+                    status_text,
+                    model,
+                )
+                raise LLMUnavailableException(
+                    f"Gemini sedang sibuk (code={code}): {' '.join(message.split())[:200]}",
+                    category="busy",
                 )
             # Check for invalid key errors (401 or specific message)
             if code in (401, 403):
@@ -297,22 +352,45 @@ class GeminiLLMService(BaseLLMService):
     async def _generate_audio_context_with_retry(
         self, api_key: str, prompt: str, timeout: float
     ) -> str:
-        """One retry on timeout, with a slightly longer second attempt."""
-        try:
-            return await self._generate_content_async(api_key, prompt, timeout=timeout)
-        except LLMUnavailableException as exc:
-            if "timed out" not in str(exc).lower():
-                raise
-            retry_timeout = min(
-                max(timeout * 1.5, timeout + 10.0),
-                float(settings.LLM_TIMEOUT_MAX_SEC),
-            )
-            logger.warning(
-                "audio-context LLM timed out at %.1fs; retrying once at %.1fs",
-                timeout,
-                retry_timeout,
-            )
-            return await self._generate_content_async(api_key, prompt, timeout=retry_timeout)
+        """Retry transient provider failures with an escalating backoff.
+
+        A single attempt is bounded by ``timeout``. Transient failures (busy,
+        quota, network, slow response) are retried up to
+        ``LLM_RETRY_MAX_ATTEMPTS`` times with a 2s -> 6s backoff, and the whole
+        sequence never exceeds ``LLM_RETRY_BUDGET_SEC``. Model-not-found and
+        invalid-key failures fail fast. The caller always falls back to the
+        deterministic plan, so a generate call can never hang here.
+        """
+        max_retries = max(0, int(settings.LLM_RETRY_MAX_ATTEMPTS))
+        base_delay = max(0.0, float(settings.LLM_RETRY_BASE_DELAY_SEC))
+        max_delay = max(base_delay, float(settings.LLM_RETRY_MAX_DELAY_SEC))
+        budget = max(timeout, float(settings.LLM_RETRY_BUDGET_SEC))
+        deadline = time.monotonic() + budget
+
+        attempt = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            attempt_timeout = max(1.0, min(float(timeout), remaining))
+            try:
+                return await self._generate_content_async(
+                    api_key, prompt, timeout=attempt_timeout
+                )
+            except LLMUnavailableException as exc:
+                if attempt >= max_retries or not is_retryable_llm_error(exc):
+                    raise
+                delay = min(max_delay, base_delay * (2 ** attempt))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or delay >= remaining:
+                    # No time left for another attempt within the budget.
+                    raise
+                logger.warning(
+                    "audio-context LLM attempt %d failed (%s); retrying in %.1fs",
+                    attempt + 1,
+                    llm_fallback_label(exc),
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                attempt += 1
 
     async def refine_subtitles(
         self,
@@ -607,6 +685,12 @@ Rules:
         max_clips: int = 12,
         min_clip_duration: float = 3.0,
         max_clip_duration: float = 6.0,
+        title_source: Optional[str] = None,
+        title_is_confident: Optional[bool] = None,
+        audio_tempo_bpm: Optional[float] = None,
+        audio_energy: Optional[float] = None,
+        avoid_queries: Optional[List[str]] = None,
+        fixed_visual_theme: Optional[str] = None,
     ) -> dict:
         window_start = max(0.0, float(range_start or 0.0))
         window_end = float(range_end) if range_end is not None else float(duration)
@@ -617,39 +701,102 @@ Rules:
             transcript, settings.LLM_MAX_TRANSCRIPT_CHARS
         )
 
+        title_trust = "unknown"
+        if title_is_confident is True:
+            title_trust = "confident"
+        elif title_is_confident is False:
+            title_trust = "uncertain"
+
+        avoid_list = [str(q).strip() for q in (avoid_queries or []) if str(q).strip()][:40]
+
+        fixed_theme = " ".join(str(fixed_visual_theme or "").split())[:100] or None
+
         payload = {
             "song_title": song_title,
+            "title_source": title_source,
+            "title_trust": title_trust,
             "artist": artist,
             "genre": genre,
             "context_hint": context_hint,
             "mood_hint": mood_hint,
             "transcript": clipped_transcript,
             "transcript_truncated": transcript_truncated,
+            "audio_tempo_bpm": audio_tempo_bpm,
+            "audio_energy": audio_energy,
+            "fixed_visual_theme": fixed_theme,
             "duration": round(window_length, 2),
             "range_start": round(window_start, 2),
             "range_end": round(window_end, 2),
             "max_clips": max_clips,
             "min_clip_duration": min_clip_duration,
             "max_clip_duration": max_clip_duration,
+            "avoid_queries": avoid_list,
             "language": language,
             "aspect_ratio": aspect_ratio,
         }
 
-        prompt = f"""
-You are a cinematic music-video editor AI that plans stock B-roll for a timeline.
+        if fixed_theme:
+            theme_rule = f"""
+THEME IS FIXED for this window: "{fixed_theme}".
+- Keep every keyword and search_query inside this exact theme.
+- 'visual_theme' in your output MUST be exactly "{fixed_theme}".
+- Do NOT invent a different global theme.
+"""
+        else:
+            theme_rule = (
+                "STEP 1 — Pick ONE global visual theme for the whole window, as described above."
+            )
 
-Analyze the audio context below and decide what should appear on screen.
+        prompt = f"""
+You are a senior music-video editor planning stock B-roll for a timeline.
+
+STEP 1 — Pick ONE global visual theme for the whole window.
+- 'visual_theme' MUST be a short, concrete phrase a stock-video search could use
+  (place + subject + style), for example "rainy neon city at night".
+- Base it on song_title, mood_hint, genre and CONCRETE imagery in the transcript.
+- 'title_trust' tells you how much to trust the title:
+  * "confident": the title is real metadata, use it as the strongest signal.
+  * "uncertain": the title was guessed from a file name; treat it as a weak hint.
+  * "unknown": there is no title at all.
+  When the title is not confident, build the theme from concrete visuals in the
+  transcript plus the mood, and keep it general. Never invent a specific person,
+  brand, film, game or place that the inputs do not support.
+
+{theme_rule}
+
+STEP 2 — For each planned segment return:
+- 'keywords': 3-6 CONCRETE visual keywords. Each one MUST name something a camera
+  can film: a person, a place, an object, nature, an activity or the weather.
+  FORBIDDEN (never use these as keywords): abstract nouns and feelings such as
+  love, sadness, memory, time, jealousy, freedom, hope, soul, destiny,
+  relationship, nostalgia, dream.
+- 'search_query': 2-6 English words built as SUBJECT + ACTION/ATMOSPHERE + STYLE
+  (time of day, colour, camera angle), for example "woman opening door golden hour".
+  NEVER output a single word: a lone noun matches unrelated clips.
+- 'backup_keywords': 2-4 more concrete keywords from the SAME global theme, used
+  when the main query finds no clip. They must stay inside the theme.
+- 'mood' (1-3 words) and 'reason' (short, no lyrics quoted).
+
+STEP 3 — Uniqueness is MANDATORY:
+- No two segments may share the same 'search_query'.
+- No 'search_query' may equal any string in 'avoid_queries'.
+- If two segments would be similar, vary the subject, the camera angle or the time
+  of day (for example "cyclist crossing bridge at dawn" vs "cyclist close up rain").
+  If you run out of distinct ideas, keep the same subject but change the action,
+  angle or time of day. Never output a single-word query.
+
+PACING: 'audio_tempo_bpm' and 'audio_energy' are measured from the real audio.
+High tempo/energy -> dynamic actions and motion. Low tempo/energy -> calmer, slower
+scenes. Use them to choose subjects and actions, never as keyword text.
 
 SOURCE PRIORITY (strict):
-1. 'song_title' and 'mood_hint' are the STRONGEST signals. If the title references a
-   place, activity or theme (for example "Tokyo Drift"), every clip MUST match that theme
-   (car racing, drift, street racing, night city, neon roads, speed).
+1. A confident 'song_title' and 'mood_hint' are the strongest signals.
 2. 'genre', 'artist' and 'context_hint' reinforce the theme.
-3. 'transcript' (lyrics) is only ONE source. Use it only when it explicitly describes
-   concrete visuals. If the lyrics are generic, repetitive or do not mention visuals,
-   IGNORE them and follow the title + mood.
-4. NEVER fall back to generic nature/landscape footage unless the title, mood or lyrics
-   explicitly indicate nature.
+3. 'transcript' (lyrics) is only ONE source. Use it only when it explicitly
+   describes concrete visuals. If the lyrics are generic or non-visual, IGNORE them
+   and follow the title + mood + theme.
+4. NEVER fall back to generic nature/landscape footage unless the title, mood or
+   lyrics explicitly indicate nature.
 
 Audio context JSON:
 {json.dumps(payload, ensure_ascii=False)}
@@ -658,23 +805,18 @@ Rules:
 1. Plan ONLY the requested window: first segment MUST start at {window_start} and the last MUST end at {window_end}.
 2. Produce at most {max_clips} consecutive clips. Each clip MUST be between {min_clip_duration} and {max_clip_duration} seconds.
 3. No gaps and no overlaps between segments. Do NOT plan outside the window.
-4. For each segment return 'keywords': an array of 3-6 CONCRETE English stock-footage
-   search terms (objects, places, actions, e.g. ["drift car", "night street", "neon city"]).
-   No abstract words, no feelings, no single vague nouns.
-5. 'search_query' MUST be in English, 2-6 words, built from the keywords and highly
-   searchable on Pexels/Pixabay (e.g. "drift car night street", "tokyo neon street").
-6. 'mood' is a short tag of 1-3 words (e.g. "high energy", "neon night", "melancholic").
-7. 'reason' is a short explanation of why the clip fits the audio at that timestamp.
-8. Output ONLY a valid JSON object, no markdown code blocks, matching this schema:
+4. Output ONLY a valid JSON object, no markdown code blocks, matching this schema:
 {{
   "overall_mood": "string",
+  "visual_theme": "concrete phrase",
   "bpm_estimate": 128,
   "segments": [
     {{
       "start": 0.0,
       "end": 4.2,
       "keywords": ["concrete term", "concrete term", "concrete term"],
-      "search_query": "english cinematic query",
+      "backup_keywords": ["concrete term", "concrete term"],
+      "search_query": "subject action style",
       "mood": "short mood",
       "reason": "why this clip fits"
     }}
@@ -682,7 +824,13 @@ Rules:
 }}
 """
 
-        logger.debug("final audio-context prompt sent to model:\n%s", prompt)
+        # Never log the prompt body: it contains the transcript (lyrics).
+        logger.debug(
+            "audio-context prompt prepared: segments<=%d transcript_chars=%d truncated=%s",
+            max_clips,
+            len(clipped_transcript or ""),
+            transcript_truncated,
+        )
 
         # Scale the timeout with the (clipped) transcript size and retry once on
         # a timeout instead of immediately falling back to heuristic keywords.
@@ -721,6 +869,8 @@ Rules:
         if not segments:
             raise LLMUnavailableException("LLM returned an empty B-roll plan")
 
+        deduplicated = ensure_unique_queries(segments, avoid_list)
+
         try:
             bpm = int(round(float(parsed.get("bpm_estimate", 0))))
         except (TypeError, ValueError):
@@ -732,8 +882,19 @@ Rules:
         if not overall_mood:
             overall_mood = segments[0]["mood"] or "neutral"
 
+        visual_theme = " ".join(str(parsed.get("visual_theme", "") or "").split())[:100]
+        theme_reused = False
+        if fixed_theme:
+            # A fixed theme always wins so repeated generates on the same audio
+            # window stay on the same visual theme.
+            visual_theme = fixed_theme
+            theme_reused = True
+
         return {
             "overall_mood": overall_mood,
+            "visual_theme": visual_theme or None,
+            "theme_reused": theme_reused,
+            "queries_deduplicated": deduplicated,
             "bpm_estimate": bpm,
             "segments": segments,
         }
@@ -778,6 +939,15 @@ def _normalize_audio_segments(
                     keywords.append(cleaned_keyword)
             keywords = keywords[:6]
 
+        raw_backup = item.get("backup_keywords", [])
+        backup_keywords: List[str] = []
+        if isinstance(raw_backup, list):
+            for keyword in raw_backup:
+                cleaned_keyword = str(keyword).strip()[:80]
+                if cleaned_keyword and cleaned_keyword not in keywords:
+                    backup_keywords.append(cleaned_keyword)
+            backup_keywords = backup_keywords[:6]
+
         if not query and keywords:
             query = " ".join(keywords[:3])[:100]
 
@@ -788,6 +958,7 @@ def _normalize_audio_segments(
             "end": _clamp(item_end, start, end),
             "search_query": query,
             "keywords": keywords,
+            "backup_keywords": backup_keywords,
             "mood": mood,
             "reason": reason,
         })
@@ -823,6 +994,7 @@ def _normalize_audio_segments(
             "end": round(stop, 2),
             "search_query": source["search_query"] if source else "cinematic b roll",
             "keywords": source["keywords"] if source else [],
+            "backup_keywords": source["backup_keywords"] if source else [],
             "mood": source["mood"] if source else "neutral",
             "reason": source["reason"] if source else "Window plan",
         })
@@ -830,3 +1002,88 @@ def _normalize_audio_segments(
         index += 1
 
     return result
+
+
+# Concrete camera/style qualifiers used only to keep queries distinct. They are
+# searchable visual terms, never abstract feelings.
+QUERY_STYLE_QUALIFIERS = [
+    "close up",
+    "wide shot",
+    "aerial view",
+    "low angle",
+    "golden hour",
+    "blue hour",
+    "night rain",
+    "slow motion",
+    "backlit",
+    "candid",
+]
+
+
+def _query_key(value: str) -> str:
+    return " ".join(str(value or "").lower().split())
+
+
+def ensure_unique_queries(segments: list, avoid_queries: Optional[List[str]] = None) -> int:
+    """Guarantee that no two segments share a search query.
+
+    Also avoids every query in ``avoid_queries`` (previous generation of the same
+    window). Variants are always at least two words and prefer the segment's own
+    keyword pairs before appending a concrete camera/style qualifier, so a
+    replacement stays on theme instead of collapsing to a single broad word.
+
+    Returns the number of queries that had to be changed.
+    """
+    used = {_query_key(q) for q in (avoid_queries or []) if _query_key(q)}
+    changed = 0
+
+    for segment in segments or []:
+        query = str(segment.get("search_query", "") or "").strip()
+        key = _query_key(query)
+        if key and key not in used:
+            used.add(key)
+            continue
+
+        keywords = [
+            str(k).strip()
+            for k in (segment.get("backup_keywords") or [])
+            + (segment.get("keywords") or [])
+            if str(k).strip()
+        ]
+
+        candidates: List[str] = []
+        # 1. Pairs of the segment's own SHORT concrete keywords. Long entries are
+        #    already full queries (heuristic fallback), so pairing them would
+        #    concatenate two sentences.
+        short_keywords = [k for k in keywords if 1 <= len(k.split()) <= 3]
+        for index, first in enumerate(short_keywords):
+            for second in short_keywords[index + 1 :]:
+                if first != second:
+                    candidates.append(f"{first} {second}")
+        # 2. The original query + a concrete camera/style qualifier.
+        for qualifier in QUERY_STYLE_QUALIFIERS:
+            candidates.append(f"{query} {qualifier}")
+        # 3. One keyword + a qualifier.
+        for keyword in keywords:
+            for qualifier in QUERY_STYLE_QUALIFIERS:
+                candidates.append(f"{keyword} {qualifier}")
+
+        replacement = ""
+        for candidate in candidates:
+            text = " ".join(candidate.split())[:100]
+            if len(text.split()) < 2:
+                continue
+            candidate_key = _query_key(text)
+            if text and candidate_key not in used:
+                replacement = text
+                break
+
+        if not replacement:
+            qualifier = QUERY_STYLE_QUALIFIERS[0]
+            replacement = " ".join(f"{query} {qualifier}".split())[:100]
+
+        segment["search_query"] = replacement
+        used.add(_query_key(replacement))
+        changed += 1
+
+    return changed

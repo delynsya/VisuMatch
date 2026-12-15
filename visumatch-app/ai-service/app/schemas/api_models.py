@@ -155,6 +155,20 @@ class AudioContextRequest(BaseModel):
     max_clips: int = Field(default=12, ge=1, le=60)
     min_clip_duration: float = Field(default=3.0, ge=1.0, le=20)
     max_clip_duration: float = Field(default=6.0, ge=2.0, le=30)
+    # Provenance of the title so the planner knows how much to trust it. A title
+    # guessed from a file name must not override concrete visual evidence.
+    title_source: Optional[str] = Field(default=None, max_length=20)
+    title_is_confident: Optional[bool] = None
+    # Real audio analysis (ffmpeg). Optional: the planner still works without it.
+    audio_tempo_bpm: Optional[float] = Field(default=None, ge=0, le=400)
+    audio_energy: Optional[float] = Field(default=None, ge=0, le=1)
+    # Queries already used by a previous generation of the same window. The new
+    # plan must not repeat them so "generate again" varies the result.
+    avoid_queries: List[str] = Field(default_factory=list, max_length=64)
+    # Reuse an existing global visual theme for this audio window (no new theme
+    # is invented). The UI sends this until the audio changes or the user asks
+    # for a new theme.
+    fixed_visual_theme: Optional[str] = Field(default=None, max_length=100)
 
 
 class AudioContextSegment(BaseModel):
@@ -162,6 +176,7 @@ class AudioContextSegment(BaseModel):
     end: float
     search_query: str
     keywords: List[str] = Field(default_factory=list)
+    backup_keywords: List[str] = Field(default_factory=list)
     mood: str
     reason: str
 
@@ -170,7 +185,14 @@ class AudioContextResponse(BaseModel):
     source: Literal["llm", "fallback"]
     keyword_source: Literal["gemini", "fallback"] = "fallback"
     fallback_reason: Optional[str] = None
+    # Short, stable category for the fallback: busy | quota | network |
+    # model_not_found | invalid_key | slow_response | api_error.
+    fallback_category: Optional[str] = None
     overall_mood: str
+    visual_theme: Optional[str] = None
+    # True when `fixed_visual_theme` was reused instead of a new theme.
+    theme_reused: bool = False
+    queries_deduplicated: int = 0
     bpm_estimate: int
     segments: List[AudioContextSegment]
 
