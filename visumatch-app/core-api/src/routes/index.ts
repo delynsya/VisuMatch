@@ -48,8 +48,9 @@ import {
 } from '../controllers/timelineController.js';
 import {
   exportVideoHandler,
-  getExportJobHandler,
+getExportJobHandler,
   getExportJobsHandler,
+  cancelExportHandler,
   downloadExportHandler,
   getExportOptionsHandler,
   exportTimelineHandler,
@@ -713,7 +714,8 @@ export async function appRoutes(app: FastifyInstance) {
   app.get('/projects/:id/export/credits/download', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, downloadExportCreditsHandler);
   app.post('/projects/:id/export/video', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, exportVideoHandler);
   app.get('/projects/:id/exports', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, getExportJobsHandler);
-  app.get('/exports/:jobId', { preHandler: [authenticate, authorizeRole(['Creator'])] }, getExportJobHandler);
+app.get('/exports/:jobId', { preHandler: [authenticate, authorizeRole(['Creator'])] }, getExportJobHandler);
+  app.post('/exports/:jobId/cancel', { preHandler: [authenticate, authorizeRole(['Creator'])] }, cancelExportHandler);
   app.get('/exports/:jobId/download', { preHandler: [authenticate, authorizeRole(['Creator'])] }, downloadExportHandler);
   app.get('/projects/:id/export/timeline', { preHandler: [authenticate, authorizeRole(['Creator']), checkProjectOwnership] }, exportTimelineHandler);
 

@@ -4,6 +4,7 @@ import { buildApp } from './app.js';
 import { config } from './config/env.js';
 import { verifySmtp } from './integrations/mailer.js';
 import { startStartupLlmHealthCheck } from './services/llmHealthService.js';
+import { startExportCleanup } from './services/exportService.js';
 import fs from 'fs/promises';
 
 async function start() {
@@ -22,6 +23,7 @@ async function start() {
     // Non-blocking LLM model check: validates the active key from
     // API_Configurations via ai-service without delaying or failing startup.
     void startStartupLlmHealthCheck(app.log);
+    startExportCleanup(app.log);
   } catch (err) {
     app.log.error(err);
     process.exit(1);

@@ -3,6 +3,7 @@ import fsp from 'fs/promises';
 import path from 'path';
 import { config } from '../config/env.js';
 import { aiClient, TranscribeResponse } from '../integrations/aiClient.js';
+import { enqueueHeavyJob } from './heavyQueue.js';
 
 /**
  * Transcription orchestration: async ai-service job + progress + cancellation +
@@ -264,6 +265,64 @@ export interface TranscribeParams {
   onProgress?: (progress: TranscriptionProgress) => void;
   isCancelled?: () => boolean;
   signal?: AbortSignal;
+}
+
+/**
+ * Local STT (faster-whisper on this server) is heavy and shares the global
+ * lock with export. A hosted STT provider is external and must not take it.
+ */
+export function isLocalSttProvider(): boolean {
+  const provider = String((config as { sttProvider?: string }).sttProvider || 'local').toLowerCase();
+  return provider !== 'hosted';
+}
+
+export interface GovernedTranscribeParams extends TranscribeParams {
+  /** Stable id (e.g. the subtitle job id) so the UI can show queue position. */
+  queueId?: string;
+}
+
+/**
+ * Transcribe through the global heavy lock when STT is local. A cached
+ * transcript bypasses the lock; a hosted provider bypasses it entirely.
+ */
+export async function transcribeWithGovernance(
+  params: GovernedTranscribeParams,
+): Promise<TranscribeResponse> {
+  if (!isLocalSttProvider()) {
+    return transcribeWithProgress(params);
+  }
+
+  if (!config.mockAi) {
+    try {
+      const cached = await peekTranscriptionCache({
+        mediaId: params.mediaId,
+        relativeFilePath: params.relativeFilePath,
+        language: params.language,
+        userId: params.userId,
+        projectId: params.projectId,
+      });
+      if (cached.cached) return transcribeWithProgress(params);
+    } catch {
+      // Cache check is best-effort; fall through and transcribe normally.
+    }
+  }
+
+  const estimate = getTranscriptionEstimate(params.durationSec);
+  const id = params.queueId
+    ? `subtitle:${params.queueId}`
+    : `transcribe:${crypto.randomUUID()}`;
+
+  return enqueueHeavyJob({
+    id,
+    kind: 'transcribe-local',
+    label: 'Transkripsi lokal (Whisper)',
+    estimatedMs: Math.max(10_000, estimate.estimated_seconds * 1000),
+    run: (ctx) =>
+      transcribeWithProgress({
+        ...params,
+        isCancelled: () => Boolean(params.isCancelled?.()) || ctx.isCancelled(),
+      }),
+  });
 }
 
 /** Check whether a transcript already exists without starting a Whisper job. */

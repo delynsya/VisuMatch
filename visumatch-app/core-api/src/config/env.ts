@@ -58,6 +58,21 @@ function negativeNumber(raw: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed < 0 ? parsed : fallback;
 }
 
+function nonNegativeInt(raw: string | undefined, fallback: number): number {
+  const parsed = parseInt(raw || '', 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+function oneOf<T extends string>(raw: string | undefined, allowed: readonly T[], fallback: T): T {
+  const value = String(raw || '').trim().toLowerCase();
+  return (allowed as readonly string[]).includes(value) ? (value as T) : fallback;
+}
+
+const storageRoot = path.resolve(process.env.STORAGE_ROOT || '../storage');
+const exportTempRoot = process.env.EXPORT_TEMP_ROOT
+  ? path.resolve(process.env.EXPORT_TEMP_ROOT)
+  : path.join(storageRoot, 'export-tmp');
+
 export const config = {
   port: parseInt(process.env.PORT || '3000', 10),
   host: process.env.HOST || '0.0.0.0',
@@ -68,8 +83,13 @@ export const config = {
   aiServiceUrl: process.env.AI_SERVICE_URL || 'http://localhost:8001',
   internalServiceToken,
   mockAi: process.env.MOCK_AI === 'true',
-  storageRoot: path.resolve(process.env.STORAGE_ROOT || '../storage'),
+  storageRoot,
   corsOrigin: process.env.CORS_ORIGIN || '',
+
+  // Heavy-work governance for a small server (2 vCPU / 4 GB, no GPU).
+  // Hosted STT (when added) bypasses the global heavy lock.
+  sttProvider: oneOf(process.env.STT_PROVIDER, ['local', 'hosted'] as const, 'local'),
+  heavyQueueMaxLength: nonNegativeInt(process.env.HEAVY_QUEUE_MAX_LENGTH, 5),
 
   // SMTP Settings
   smtpHost: (process.env.SMTP_HOST || '').trim(),
@@ -91,6 +111,35 @@ export const config = {
   exportConcurrency: positiveInt(process.env.EXPORT_CONCURRENCY, 1),
   exportWatermarkText: process.env.EXPORT_WATERMARK_TEXT || 'VisuMatch',
   exportMaxDownloadBytes: positiveInt(process.env.EXPORT_MAX_DOWNLOAD_BYTES, 500 * 1024 * 1024),
+  // Front-door limits: reject requests that are too large for this server.
+  exportMaxDurationSec: positiveInt(process.env.EXPORT_MAX_DURATION_SEC, 900),
+  exportDefaultResolution: oneOf(
+    process.env.EXPORT_DEFAULT_RESOLUTION,
+    ['720p', '1080p'] as const,
+    '720p',
+  ),
+  exportMaxResolution: oneOf(
+    process.env.EXPORT_MAX_RESOLUTION,
+    ['720p', '1080p'] as const,
+    '1080p',
+  ),
+  exportMaxClips: positiveInt(process.env.EXPORT_MAX_CLIPS, 80),
+  exportMaxLayers: positiveInt(process.env.EXPORT_MAX_LAYERS, 4),
+  exportMaxTextClips: positiveInt(process.env.EXPORT_MAX_TEXT_CLIPS, 40),
+  // FFmpeg resource usage: light preset and a hard thread cap.
+  exportThreads: positiveInt(process.env.EXPORT_THREADS, 2),
+  exportPreset: process.env.EXPORT_PRESET || 'veryfast',
+  exportTimeoutMs: positiveInt(process.env.EXPORT_TIMEOUT_MS, 30 * 60 * 1000),
+  exportTempRoot,
+  exportTempTtlMs: positiveInt(process.env.EXPORT_TEMP_TTL_MS, 6 * 60 * 60 * 1000),
+  // Linux low-priority wrapper (ignored on Windows).
+  exportLowPriority: process.env.EXPORT_LOW_PRIORITY !== 'false',
+  exportNiceLevel: nonNegativeInt(process.env.EXPORT_NICE_LEVEL, 10),
+  exportIoniceClass: nonNegativeInt(process.env.EXPORT_IONICE_CLASS, 2),
+  exportIoniceLevel: nonNegativeInt(process.env.EXPORT_IONICE_LEVEL, 7),
+  exportSystemdScope: process.env.EXPORT_SYSTEMD_SCOPE !== 'false',
+  exportMemoryMax: process.env.EXPORT_MEMORY_MAX || '1500M',
+  exportCpuQuota: process.env.EXPORT_CPU_QUOTA || '150%',
 
   // Plan limits
   freeDailyExportLimit: positiveInt(process.env.FREE_DAILY_EXPORT_LIMIT, 3),

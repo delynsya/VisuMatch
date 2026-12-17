@@ -4,10 +4,18 @@ import { config } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
 import { aiClient } from '../integrations/aiClient.js';
 import {
-  transcribeWithProgress,
+  transcribeWithGovernance,
+  isLocalSttProvider,
   TranscriptionCancelledError,
   TranscriptionTimeoutError,
 } from '../services/transcriptionService.js';
+import {
+  assertHeavyQueueCapacity,
+  cancelHeavyJob,
+  getHeavyQueueInfo,
+  HeavyQueueCancelledError,
+  HeavyQueueFullError,
+} from '../services/heavyQueue.js';
 import { pipelineService } from '../services/pipelineService.js';
 import {
   buildSubtitles,
@@ -186,27 +194,6 @@ function parseProjectId(raw: string): number {
   return id;
 }
 
-// Bound how many subtitle jobs run at once (each triggers a Whisper job that the
-// ai-service also serializes via MAX_CONCURRENT_TRANSCRIBE).
-const MAX_CONCURRENT_JOBS = 2;
-let activeJobs = 0;
-const waiters: Array<() => void> = [];
-
-async function acquireSlot(): Promise<void> {
-  if (activeJobs < MAX_CONCURRENT_JOBS) {
-    activeJobs += 1;
-    return;
-  }
-  await new Promise<void>((resolve) => waiters.push(resolve));
-  activeJobs += 1;
-}
-
-function releaseSlot(): void {
-  activeJobs = Math.max(0, activeJobs - 1);
-  const next = waiters.shift();
-  if (next) next();
-}
-
 function subtitleOptions(duration: number, lowConfidence: boolean): SubtitleOptions {
   return {
     duration,
@@ -336,14 +323,15 @@ async function runJob(params: RunParams): Promise<void> {
   const isCancelled = () => job.cancelled;
 
   try {
-    updateSubtitleJob(job.id, { status: 'transcribing', progress: 10, stage: 'Mentranskripsi audio (Whisper)' });
+    updateSubtitleJob(job.id, { status: 'queued', progress: 5, stage: 'Menunggu antrean' });
 
     const transcribeLanguage = audioLanguage === 'auto' ? '' : audioLanguage;
-    const transcript = await transcribeWithProgress({
+    const transcript = await transcribeWithGovernance({
       mediaId,
       relativeFilePath,
       language: transcribeLanguage,
       durationSec: mediaDuration,
+      queueId: job.id,
       isCancelled,
       onProgress: (p) => {
         // Map transcription progress (0..100) into the 10..68 band.
@@ -583,7 +571,11 @@ async function runJob(params: RunParams): Promise<void> {
       });
     }
   } catch (err: any) {
-    if (isCancelled() || err instanceof TranscriptionCancelledError) {
+    if (
+      isCancelled() ||
+      err instanceof TranscriptionCancelledError ||
+      err instanceof HeavyQueueCancelledError
+    ) {
       updateSubtitleJob(job.id, { status: 'cancelled', progress: 100, stage: 'Dibatalkan' });
       return;
     }
@@ -602,8 +594,6 @@ async function runJob(params: RunParams): Promise<void> {
       stage: 'Gagal',
       error: err?.message || 'Gagal membuat subtitle.',
     });
-  } finally {
-    releaseSlot();
   }
 }
 
@@ -647,26 +637,30 @@ export async function startAutoSubtitleHandler(request: FastifyRequest, reply: F
     audioWindows = validated.windows;
   }
 
+  if (isLocalSttProvider()) {
+    try {
+      assertHeavyQueueCapacity();
+    } catch (err) {
+      if (err instanceof HeavyQueueFullError) {
+        throw new AppError(503, 'HEAVY_QUEUE_FULL', err.message);
+      }
+      throw err;
+    }
+  }
+
   const job = createSubtitleJob({ projectId, userId: request.user!.userId });
   updateSubtitleJob(job.id, { status: 'queued', progress: 5, stage: 'Menunggu antrean' });
 
   // Fire and forget; the status endpoint reports progress.
-  void (async () => {
-    await acquireSlot();
-    if (job.cancelled) {
-      releaseSlot();
-      return;
-    }
-    await runJob({
-      job,
-      relativeFilePath: media.file_path,
-      mediaDuration: duration,
-      mediaId: media.media_id,
-      audioLanguage,
-      subtitleLanguage,
-      audioWindows,
-    });
-  })();
+  void runJob({
+    job,
+    relativeFilePath: media.file_path,
+    mediaDuration: duration,
+    mediaId: media.media_id,
+    audioLanguage,
+    subtitleLanguage,
+    audioWindows,
+  });
 
   return reply.status(202).send({ job_id: job.id, status: 'queued' });
 }
@@ -679,7 +673,10 @@ export async function getAutoSubtitleHandler(request: FastifyRequest, reply: Fas
     // Same response whether missing or not owned: never leak existence.
     throw new AppError(404, 'SUBTITLE_JOB_NOT_FOUND', 'Job subtitle tidak ditemukan.');
   }
-  return reply.send(serializeSubtitleJob(job));
+  return reply.send({
+    ...serializeSubtitleJob(job),
+    queue: getHeavyQueueInfo(`subtitle:${job.id}`),
+  });
 }
 
 export async function cancelAutoSubtitleHandler(request: FastifyRequest, reply: FastifyReply) {
@@ -690,5 +687,6 @@ export async function cancelAutoSubtitleHandler(request: FastifyRequest, reply: 
     throw new AppError(404, 'SUBTITLE_JOB_NOT_FOUND', 'Job subtitle tidak ditemukan.');
   }
   cancelSubtitleJob(job.id);
+  cancelHeavyJob(`subtitle:${job.id}`);
   return reply.send(serializeSubtitleJob(job));
 }

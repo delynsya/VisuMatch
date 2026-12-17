@@ -39,7 +39,7 @@ import {
 } from './brollQueryPlan.js';
 import { saveUndoSnapshot } from './brollUndoStore.js';
 import {
-  transcribeWithProgress,
+  transcribeWithGovernance,
   TranscriptionCancelledError,
   TranscriptionTimeoutError,
 } from './transcriptionService.js';
@@ -823,7 +823,7 @@ async function tryTranscribe(
   }
 
   try {
-    const res = await transcribeWithProgress({
+    const res = await transcribeWithGovernance({
       mediaId: input.mediaId ?? null,
       relativeFilePath: input.relativeFilePath,
       language,

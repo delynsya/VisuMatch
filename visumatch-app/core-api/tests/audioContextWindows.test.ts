@@ -60,6 +60,7 @@ const transcriptionErrors = vi.hoisted(() => {
 });
 vi.mock('../src/services/transcriptionService.js', () => ({
   transcribeWithProgress: mocks.transcribe,
+  transcribeWithGovernance: mocks.transcribe,
   TranscriptionCancelledError: transcriptionErrors.TranscriptionCancelledError,
   TranscriptionTimeoutError: transcriptionErrors.TranscriptionTimeoutError,
   peekTranscriptionCache: vi.fn(),

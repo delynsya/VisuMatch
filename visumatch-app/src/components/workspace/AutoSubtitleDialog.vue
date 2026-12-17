@@ -37,6 +37,7 @@ const progress = ref(0)
 const stage = ref('')
 const errorText = ref('')
 const jobId = ref(null)
+const queueInfo = ref(null)
 const result = ref(null)
 const lines = ref([])
 const droppedLines = ref([])
@@ -101,6 +102,7 @@ const reset = () => {
   stage.value = ''
   errorText.value = ''
   jobId.value = null
+  queueInfo.value = null
   result.value = null
   lines.value = []
   droppedLines.value = []
@@ -178,6 +180,7 @@ const poll = async () => {
     if (token !== requestToken) return
     progress.value = job.progress ?? 0
     stage.value = job.stage || ''
+    queueInfo.value = job.queue || null
     if (job.status === 'done' && job.result) {
       stopPolling()
       applyResult(job)
@@ -391,6 +394,18 @@ onBeforeUnmount(() => {
               <LoaderCircle class="h-4 w-4 shrink-0 animate-spin text-brand" />
               <div class="min-w-0 flex-1">
                 <p class="text-sm font-medium text-ink">{{ stage || 'Memproses…' }}</p>
+                <p
+                  v-if="queueInfo && queueInfo.state !== 'not_found'"
+                  class="mt-0.5 text-[11px] text-mist"
+                >
+                  <template v-if="queueInfo.state === 'queued'">
+                    Posisi antrean {{ queueInfo.position }} dari {{ queueInfo.queue_length }}
+                    <span v-if="queueInfo.estimated_wait_seconds">
+                      · perkiraan {{ queueInfo.estimated_wait_seconds }} dtk
+                    </span>
+                  </template>
+                  <template v-else>Sedang diproses di antrean pekerjaan berat.</template>
+                </p>
                 <div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-deep">
                   <div class="h-full bg-brand transition-all" :style="{ width: `${progress}%` }"></div>
                 </div>

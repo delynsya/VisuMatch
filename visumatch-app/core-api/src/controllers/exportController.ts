@@ -9,11 +9,20 @@ import { AppError } from '../utils/errors.js';
 import { checkFfmpeg } from '../utils/ffmpeg.js';
 import {
   enqueueExportJob,
+  cancelExportJob,
+  inspectExportRequest,
+  estimateExportMs,
+  guardExportResolution,
   ratioFromProjectResolution,
   dimensionsFor,
   sanitizeExportFileName,
   type ExportResolution,
 } from '../services/exportService.js';
+import {
+  assertHeavyQueueCapacity,
+  getHeavyQueueInfo,
+  HeavyQueueFullError,
+} from '../services/heavyQueue.js';
 import { getEffectivePlanForUser, getQuotaForUser } from '../services/subscriptionService.js';
 import {
   collectCreditItems,
@@ -62,7 +71,9 @@ export async function getExportOptionsHandler(request: FastifyRequest, reply: Fa
   const ratio = ratioFromProjectResolution(project.resolution);
   const dims720 = dimensionsFor(ratio, '720p');
   const dims1080 = dimensionsFor(ratio, '1080p');
-  const defaultResolution = plan === 'free' ? '720p' : '1080p';
+  const inspection = await inspectExportRequest(projectId, request.log);
+  const defaultResolution = inspection.limits.defaultResolution;
+  const allow1080 = plan === 'premium' && inspection.limits.maxResolution === '1080p';
 
   return reply.send({
     plan,
@@ -77,6 +88,15 @@ export async function getExportOptionsHandler(request: FastifyRequest, reply: Fa
       `${project.project_name}-${defaultResolution}`,
       project.project_name,
     ),
+    limits: {
+      max_duration_sec: inspection.limits.maxDurationSec,
+      max_resolution: inspection.limits.maxResolution,
+      max_clips: inspection.limits.maxClips,
+      max_layers: inspection.limits.maxLayers,
+      max_text_clips: inspection.limits.maxTextClips,
+    },
+    project_stats: inspection.stats,
+    warnings: inspection.violations,
     resolutions: [
       {
         value: '720p',
@@ -88,7 +108,8 @@ export async function getExportOptionsHandler(request: FastifyRequest, reply: Fa
         value: '1080p',
         width: dims1080.width,
         height: dims1080.height,
-        allowed: plan === 'premium',
+        allowed: allow1080,
+        note: allow1080 ? null : 'Dibatasi oleh batas server.',
       },
     ],
   });
@@ -113,6 +134,11 @@ export async function exportVideoHandler(request: FastifyRequest, reply: Fastify
     throw new AppError(404, 'PROJECT_NOT_FOUND', 'Project not found');
   }
 
+  const inspection = await inspectExportRequest(projectId, request.log);
+  if (inspection.violations.length > 0) {
+    throw new AppError(422, 'EXPORT_LIMITS_EXCEEDED', inspection.violations.join(' '));
+  }
+
   const plan = await getPlanForUser(request.user!.userId);
   if (plan === 'free' && resolution !== '720p') {
     throw new AppError(
@@ -122,6 +148,12 @@ export async function exportVideoHandler(request: FastifyRequest, reply: Fastify
     );
   }
 
+  const guarded = guardExportResolution(resolution, inspection.limits);
+  const effectiveResolution: ExportResolution = guarded.resolution;
+  const adjustmentNotice = guarded.adjusted
+    ? `Resolusi 1080p diturunkan otomatis ke 720p karena batas maksimum server (${inspection.limits.maxResolution}).`
+    : null;
+
   const quota = await getQuotaForUser(request.user!.userId);
   if (quota.exports_today.used >= quota.exports_today.limit) {
     const planLabel = plan === 'premium' ? 'Premium' : 'Free';
@@ -130,6 +162,15 @@ export async function exportVideoHandler(request: FastifyRequest, reply: Fastify
       'PLAN_EXPORT_LIMIT',
       `Batas ekspor harian paket ${planLabel} (${quota.exports_today.limit} ekspor) sudah tercapai. Coba lagi besok atau upgrade ke Premium.`,
     );
+  }
+
+  try {
+    assertHeavyQueueCapacity();
+  } catch (err) {
+    if (err instanceof HeavyQueueFullError) {
+      throw new AppError(503, 'HEAVY_QUEUE_FULL', err.message);
+    }
+    throw err;
   }
 
   const ffmpeg = await checkFfmpeg();
@@ -143,15 +184,15 @@ export async function exportVideoHandler(request: FastifyRequest, reply: Fastify
 
   const ratio = ratioFromProjectResolution(project.resolution);
   const watermark = plan === 'free';
-  const fallbackName = `${project.project_name}-${resolution}`;
+  const fallbackName = `${project.project_name}-${effectiveResolution}`;
   const safeFileName = sanitizeExportFileName(file_name || fallbackName, fallbackName);
-  const bitrate = resolution === '1080p' ? '8M' : '5M';
+  const bitrate = effectiveResolution === '1080p' ? '8M' : '5M';
 
   const job = await prisma.exportJob.create({
     data: {
       project_id: projectId,
       type: 'video',
-      resolution,
+      resolution: effectiveResolution,
       ratio,
       bitrate,
       status: 'queued',
@@ -161,13 +202,14 @@ export async function exportVideoHandler(request: FastifyRequest, reply: Fastify
     },
   });
 
-  enqueueExportJob(job.job_id, request.log);
+  enqueueExportJob(job.job_id, request.log, estimateExportMs(inspection.stats.durationSec));
   request.log.info(
     {
       jobId: job.job_id,
       projectId,
       plan,
-      resolution,
+      resolution: effectiveResolution,
+      resolutionAdjusted: guarded.adjusted,
       ratio,
       watermark,
     },
@@ -176,6 +218,9 @@ export async function exportVideoHandler(request: FastifyRequest, reply: Fastify
 
   return reply.status(202).send({
     jobId: job.job_id,
+    adjusted_resolution: guarded.adjusted ? effectiveResolution : null,
+    notice: adjustmentNotice,
+    queue: getHeavyQueueInfo(`export:${job.job_id}`),
     job: {
       ...job,
       download_available: false,
@@ -208,7 +253,43 @@ export async function getExportJobHandler(request: FastifyRequest, reply: Fastif
     job: {
       ...jobData,
       download_available: Boolean(jobData.file_path),
+      queue: getHeavyQueueInfo(`export:${jobData.job_id}`),
     },
+  });
+}
+
+export async function cancelExportHandler(request: FastifyRequest, reply: FastifyReply) {
+  const { jobId } = request.params as { jobId: string };
+  const id = parseJobId(jobId);
+
+  const job = await prisma.exportJob.findUnique({
+    where: { job_id: id },
+    include: { project: { select: { user_id: true } } },
+  });
+  if (!job) {
+    throw new AppError(404, 'JOB_NOT_FOUND', 'Export job not found');
+  }
+  if (job.project.user_id !== request.user!.userId) {
+    throw new AppError(403, 'FORBIDDEN', 'You do not have access to this export job');
+  }
+  if (job.status !== 'queued' && job.status !== 'rendering') {
+    throw new AppError(
+      409,
+      'EXPORT_NOT_CANCELLABLE',
+      'Ekspor ini sudah selesai atau tidak sedang berjalan.',
+    );
+  }
+
+  await cancelExportJob(id);
+  const updated = await prisma.exportJob.findUnique({ where: { job_id: id } });
+  return reply.send({
+    job: updated
+      ? {
+          ...updated,
+          download_available: Boolean(updated.file_path),
+          queue: getHeavyQueueInfo(`export:${id}`),
+        }
+      : null,
   });
 }
 
@@ -226,6 +307,10 @@ export async function getExportJobsHandler(request: FastifyRequest, reply: Fasti
     jobs: jobs.map((job) => ({
       ...job,
       download_available: Boolean(job.file_path),
+      queue:
+        job.status === 'queued' || job.status === 'rendering'
+          ? getHeavyQueueInfo(`export:${job.job_id}`)
+          : null,
     })),
   });
 }

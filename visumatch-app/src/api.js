@@ -388,6 +388,8 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   getExportJob: (jobId) => apiRequest(`/exports/${jobId}`, { method: 'GET' }),
+  cancelExport: (jobId) =>
+    apiRequest(`/exports/${jobId}/cancel`, { method: 'POST', body: JSON.stringify({}) }),
   getProjectExports: (projectId) =>
     apiRequest(`/projects/${projectId}/exports`, { method: 'GET' }),
   downloadExport: (jobId) =>

@@ -12,11 +12,112 @@ import {
   runFfmpeg,
   FfmpegNotFoundError,
   FfmpegRunError,
+  FfmpegTimeoutError,
+  FfmpegAbortedError,
 } from '../utils/ffmpeg.js';
+import {
+  enqueueHeavyJob,
+  cancelHeavyJob,
+  HeavyQueueCancelledError,
+  HeavyQueueFullError,
+  type HeavyJobContext,
+} from './heavyQueue.js';
 
 const EXPORTS_DIR = path.join(config.storageRoot, 'exports');
 const EDITOR_STATE_DIR = path.join(config.storageRoot, 'project-editor');
 const MIN_SEGMENT_SECONDS = 0.02;
+
+function exportTempRoot(): string {
+  const configured = (config as { exportTempRoot?: string }).exportTempRoot;
+  return configured ? path.resolve(configured) : path.join(config.storageRoot, 'export-tmp');
+}
+
+export interface ExportLimits {
+  maxDurationSec: number;
+  defaultResolution: ExportResolution;
+  maxResolution: ExportResolution;
+  maxClips: number;
+  maxLayers: number;
+  maxTextClips: number;
+}
+
+export interface ExportProjectStats {
+  durationSec: number;
+  clipCount: number;
+  layerCount: number;
+  textClipCount: number;
+}
+
+export function getExportLimits(): ExportLimits {
+  const raw = config as {
+    exportMaxDurationSec?: number;
+    exportDefaultResolution?: ExportResolution;
+    exportMaxResolution?: ExportResolution;
+    exportMaxClips?: number;
+    exportMaxLayers?: number;
+    exportMaxTextClips?: number;
+  };
+  const maxResolution = raw.exportMaxResolution === '720p' ? '720p' : '1080p';
+  const defaultResolution =
+    raw.exportDefaultResolution === '1080p' && maxResolution === '1080p' ? '1080p' : '720p';
+  return {
+    maxDurationSec: Number(raw.exportMaxDurationSec) > 0 ? Number(raw.exportMaxDurationSec) : 900,
+    defaultResolution,
+    maxResolution,
+    maxClips: Number(raw.exportMaxClips) > 0 ? Number(raw.exportMaxClips) : 80,
+    maxLayers: Number(raw.exportMaxLayers) > 0 ? Number(raw.exportMaxLayers) : 4,
+    maxTextClips: Number(raw.exportMaxTextClips) > 0 ? Number(raw.exportMaxTextClips) : 40,
+  };
+}
+
+/**
+ * Reject requests that are too large for a small server. Pure so the limits
+ * are easy to test without touching the database.
+ */
+export function evaluateExportLimits(
+  stats: ExportProjectStats,
+  limits: ExportLimits = getExportLimits(),
+): string[] {
+  const violations: string[] = [];
+  if (stats.durationSec > limits.maxDurationSec + 0.5) {
+    violations.push(
+      `Durasi proyek ${Math.ceil(stats.durationSec)} dtk melebihi batas server (${limits.maxDurationSec} dtk).`,
+    );
+  }
+  if (stats.clipCount > limits.maxClips) {
+    violations.push(
+      `Jumlah klip ${stats.clipCount} melebihi batas server (${limits.maxClips} klip).`,
+    );
+  }
+  if (stats.layerCount > limits.maxLayers) {
+    violations.push(
+      `Jumlah layer video ${stats.layerCount} melebihi batas server (${limits.maxLayers} layer).`,
+    );
+  }
+  if (stats.textClipCount > limits.maxTextClips) {
+    violations.push(
+      `Jumlah teks ${stats.textClipCount} melebihi batas server (${limits.maxTextClips} teks).`,
+    );
+  }
+  return violations;
+}
+
+/** Resolution guard: 1080p is downgraded automatically when the server cap is 720p. */
+export function guardExportResolution(
+  requested: ExportResolution,
+  limits: ExportLimits = getExportLimits(),
+): { resolution: ExportResolution; adjusted: boolean } {
+  if (requested === '1080p' && limits.maxResolution !== '1080p') {
+    return { resolution: '720p', adjusted: true };
+  }
+  return { resolution: requested, adjusted: false };
+}
+
+/** Rough export duration for the visible queue ETA (seconds -> ms). */
+export function estimateExportMs(durationSec: number): number {
+  const duration = Number(durationSec) > 0 ? Number(durationSec) : 0;
+  return Math.max(30_000, Math.ceil(duration * 2500));
+}
 
 export type ExportRatio = '16:9' | '9:16' | '1:1';
 export type ExportResolution = '720p' | '1080p';
@@ -374,7 +475,7 @@ async function pathExists(filePath: string): Promise<boolean> {
   }
 }
 
-async function readEditorState(projectId: number, logger: FastifyBaseLogger): Promise<EditorState> {
+export async function readEditorState(projectId: number, logger: FastifyBaseLogger): Promise<EditorState> {
   const statePath = path.join(EDITOR_STATE_DIR, `${projectId}.json`);
   try {
     const raw = await fsp.readFile(statePath, 'utf8');
@@ -387,7 +488,87 @@ async function readEditorState(projectId: number, logger: FastifyBaseLogger): Pr
   }
 }
 
-async function downloadBrollToFile(url: string, destination: string, logger: FastifyBaseLogger): Promise<void> {
+export interface ExportInspection {
+  stats: ExportProjectStats;
+  limits: ExportLimits;
+  violations: string[];
+}
+
+/**
+ * Read the project's timeline/editor state and compare it with the configured
+ * export limits. Used both by the request endpoint (reject early) and by the
+ * renderer (defense in depth).
+ */
+export async function inspectExportRequest(
+  projectId: number,
+  logger: FastifyBaseLogger,
+): Promise<ExportInspection> {
+  const project = await prisma.projects.findUnique({
+    where: { project_id: projectId },
+    include: {
+      media_aroll: true,
+      timeline_edl: true,
+    },
+  });
+  if (!project) {
+    throw new ExportUserError('PROJECT_NOT_FOUND', 'Proyek tidak ditemukan.');
+  }
+
+  const state = await readEditorState(projectId, logger);
+  const mediaDuration = (project.media_aroll || []).reduce(
+    (acc, media) => Math.max(acc, finiteNumber(media.duration, 0)),
+    0,
+  );
+  const timelineEnd = (project.timeline_edl || []).reduce(
+    (acc, clip) => Math.max(acc, finiteNumber(clip.end_pos, 0)),
+    0,
+  );
+  const textEnd = (state.textClips || []).reduce(
+    (acc, clip) =>
+      Math.max(
+        acc,
+        finiteNumber(clip.end, finiteNumber(clip.start, 0) + finiteNumber(clip.duration, 0)),
+      ),
+    0,
+  );
+  const audioEnd = (state.audioClips || []).reduce(
+    (acc, clip) =>
+      Math.max(
+        acc,
+        finiteNumber(
+          clip.end,
+          finiteNumber(clip.start, 0) +
+            (finiteNumber(clip.offsetEnd, 0) - finiteNumber(clip.offsetStart, 0)),
+        ),
+      ),
+    0,
+  );
+
+  const layers = new Set<string>();
+  for (const clip of project.timeline_edl || []) {
+    layers.add(String(clip.track_layer || 'V1'));
+  }
+  for (const track of state.tracks || []) {
+    if (!track || track.kind === 'audio') continue;
+    if (track.id) layers.add(String(track.id));
+  }
+
+  const stats: ExportProjectStats = {
+    durationSec: Math.max(mediaDuration, timelineEnd, textEnd, audioEnd),
+    clipCount: (project.timeline_edl || []).length,
+    layerCount: layers.size,
+    textClipCount: (state.textClips || []).length,
+  };
+  const limits = getExportLimits();
+  return { stats, limits, violations: evaluateExportLimits(stats, limits) };
+}
+
+async function downloadBrollToFile(
+  url: string,
+  destination: string,
+  logger: FastifyBaseLogger,
+  signal?: AbortSignal,
+): Promise<void> {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -406,6 +587,7 @@ async function downloadBrollToFile(url: string, destination: string, logger: Fas
       maxContentLength: config.exportMaxDownloadBytes,
       maxBodyLength: config.exportMaxDownloadBytes,
       headers: { 'User-Agent': 'VisuMatch/1.0 (+video-export)' },
+      signal,
     });
     await pipeline(response.data, createWriteStream(destination));
     const stat = await fsp.stat(destination);
@@ -413,6 +595,9 @@ async function downloadBrollToFile(url: string, destination: string, logger: Fas
       throw new Error('File hasil unduhan kosong');
     }
   } catch (err: any) {
+    if (signal?.aborted) {
+      throw new HeavyQueueCancelledError('export');
+    }
     logger.error({ err, url }, 'Failed to download B-Roll clip');
     throw new ExportUserError(
       'CLIP_DOWNLOAD_FAILED',
@@ -437,6 +622,7 @@ async function resolveBrollSource(
   index: number,
   tempDir: string,
   logger: FastifyBaseLogger,
+  signal?: AbortSignal,
 ): Promise<string> {
   if (clip.user_clip) {
     const filePath = String(clip.user_clip.file_path || '').trim();
@@ -460,7 +646,7 @@ async function resolveBrollSource(
     }
     if (/^https?:\/\//i.test(filePath)) {
       const destination = path.join(tempDir, `clip-${index}${extensionFromUrl(filePath)}`);
-      await downloadBrollToFile(filePath, destination, logger);
+      await downloadBrollToFile(filePath, destination, logger, signal);
       return destination;
     }
     const resolved = resolveStoragePath(filePath);
@@ -500,7 +686,7 @@ async function resolveBrollSource(
   }
   if (/^https?:\/\//i.test(sourceUrl)) {
     const destination = path.join(tempDir, `clip-${index}${extensionFromUrl(sourceUrl)}`);
-    await downloadBrollToFile(sourceUrl, destination, logger);
+    await downloadBrollToFile(sourceUrl, destination, logger, signal);
     return destination;
   }
 
@@ -543,6 +729,7 @@ async function buildExportPlan(
   state: EditorState,
   tempDir: string,
   logger: FastifyBaseLogger,
+  signal?: AbortSignal,
 ): Promise<ExportPlan> {
   const primaryMedia = mediaRows[0] || null;
   let primaryMediaPath: string | null = null;
@@ -660,7 +847,7 @@ async function buildExportPlan(
       addGapSegments(baseSegments, cursor, start, arollDuration, primaryMediaPath, primaryMediaHasVideo);
     }
 
-    const sourcePath = await resolveBrollSource(clip, sourceIndex, tempDir, logger);
+    const sourcePath = await resolveBrollSource(clip, sourceIndex, tempDir, logger, signal);
     sourceIndex += 1;
     const length = end - start;
     const { fadeIn, fadeOut } = clipFade(clip, length);
@@ -724,7 +911,7 @@ async function buildExportPlan(
       const end = Math.min(totalDuration, clip.end);
       if (end - start < MIN_SEGMENT_SECONDS) continue;
 
-      const sourcePath = await resolveBrollSource(clip, sourceIndex, tempDir, logger);
+      const sourcePath = await resolveBrollSource(clip, sourceIndex, tempDir, logger, signal);
       sourceIndex += 1;
       const length = end - start;
       const { fadeIn, fadeOut } = clipFade(clip, length);
@@ -1175,6 +1362,29 @@ function extractErrorDetails(err: unknown): { code: string; message: string; std
         'FFmpeg tidak ditemukan di server. Pasang FFmpeg dan pastikan ada di PATH, atau set FFMPEG_PATH. Lihat README untuk cara pasang di Windows.',
     };
   }
+  if (err instanceof FfmpegTimeoutError) {
+    return {
+      code: 'EXPORT_TIMEOUT',
+      message:
+        `Render melebihi batas waktu (${Math.round(err.timeoutMs / 1000)} dtk) dan dihentikan. ` +
+        'Coba perpendek durasi atau turunkan resolusi, lalu ekspor ulang.',
+    };
+  }
+  if (err instanceof FfmpegAbortedError || err instanceof HeavyQueueCancelledError) {
+    return {
+      code: 'EXPORT_CANCELLED',
+      message: 'Ekspor dibatalkan dan file sementara sudah dibersihkan.',
+    };
+  }
+  if (err instanceof FfmpegRunError && err.isOutOfMemory) {
+    return {
+      code: 'FFMPEG_OUT_OF_MEMORY',
+      message:
+        'Render kehabisan memori di server dan dihentikan. Server tetap berjalan. ' +
+        'Coba turunkan resolusi (720p), perpendek durasi, atau kurangi jumlah klip/layer.',
+      stderr: err.stderr,
+    };
+  }
   if (err instanceof FfmpegRunError) {
     return {
       code: 'FFMPEG_RENDER_FAILED',
@@ -1198,7 +1408,11 @@ async function updateJobProgress(jobId: number, progress: number): Promise<void>
     .catch(() => undefined);
 }
 
-async function renderExportJob(jobId: number, logger: FastifyBaseLogger): Promise<void> {
+async function renderExportJob(
+  jobId: number,
+  logger: FastifyBaseLogger,
+  ctx: HeavyJobContext,
+): Promise<void> {
   const job = await prisma.exportJob.findUnique({
     where: { job_id: jobId },
     include: {
@@ -1225,6 +1439,7 @@ async function renderExportJob(jobId: number, logger: FastifyBaseLogger): Promis
 
   let tempDir: string | null = null;
   try {
+    ctx.throwIfCancelled();
     const ffmpeg = await checkFfmpeg();
     if (!ffmpeg.available) {
       throw new ExportUserError(
@@ -1239,7 +1454,9 @@ async function renderExportJob(jobId: number, logger: FastifyBaseLogger): Promis
     });
 
     await fsp.mkdir(EXPORTS_DIR, { recursive: true });
-    tempDir = await fsp.mkdtemp(path.join(EXPORTS_DIR, `tmp-${jobId}-`));
+    const tempRoot = exportTempRoot();
+    await fsp.mkdir(tempRoot, { recursive: true });
+    tempDir = await fsp.mkdtemp(path.join(tempRoot, `job-${jobId}-`));
 
     const projectId = job.project_id;
     const state = await readEditorState(projectId, logger);
@@ -1251,15 +1468,42 @@ async function renderExportJob(jobId: number, logger: FastifyBaseLogger): Promis
     })) as MediaRow[];
     const timelineClips = (job.project.timeline_edl || []) as unknown as TimelineClip[];
 
-    const plan = await buildExportPlan(projectId, timelineClips, mediaRows, state, tempDir, logger);
+    const plan = await buildExportPlan(
+      projectId,
+      timelineClips,
+      mediaRows,
+      state,
+      tempDir,
+      logger,
+      ctx.signal,
+    );
+    ctx.throwIfCancelled();
+
+    const limits = getExportLimits();
+    const violations = evaluateExportLimits(
+      {
+        durationSec: plan.totalDuration,
+        clipCount: timelineClips.length,
+        layerCount: 1 + plan.overlayTracks.length,
+        textClipCount: (state.textClips || []).length,
+      },
+      limits,
+    );
+    if (violations.length > 0) {
+      throw new ExportUserError('EXPORT_LIMITS_EXCEEDED', violations.join(' '));
+    }
+
     const ratio = (job.ratio as ExportRatio) || ratioFromProjectResolution(job.project.resolution);
-    const resolution = (job.resolution as ExportResolution) || '720p';
+    const requestedResolution = (job.resolution as ExportResolution) || limits.defaultResolution;
+    const resolution = guardExportResolution(requestedResolution, limits).resolution;
     const { width, height } = dimensionsFor(ratio, resolution);
 
     const assFileName = await writeAssFile(plan, width, height, job.watermark, state, tempDir);
     const { inputArgs, filterGraph } = buildFilterGraph(plan, width, height, assFileName);
 
     const outputPath = path.join(tempDir, 'output.mp4');
+    const threads = Math.max(1, Number((config as { exportThreads?: number }).exportThreads) || 2);
+    const preset = String((config as { exportPreset?: string }).exportPreset || 'veryfast');
     const args = [
       '-y',
       '-hide_banner',
@@ -1278,7 +1522,9 @@ async function renderExportJob(jobId: number, logger: FastifyBaseLogger): Promis
       '-c:v',
       'libx264',
       '-preset',
-      'medium',
+      preset,
+      '-threads',
+      String(threads),
       '-crf',
       '20',
       '-pix_fmt',
@@ -1318,7 +1564,11 @@ async function renderExportJob(jobId: number, logger: FastifyBaseLogger): Promis
 
     await runFfmpeg(args, {
       cwd: tempDir,
-      timeoutMs: 30 * 60 * 1000,
+      timeoutMs:
+        Number((config as { exportTimeoutMs?: number }).exportTimeoutMs) > 0
+          ? Number((config as { exportTimeoutMs?: number }).exportTimeoutMs)
+          : 30 * 60 * 1000,
+      signal: ctx.signal,
       onProgress: (seconds) => {
         const now = Date.now();
         if (now - lastProgressAt < 500) return;
@@ -1333,7 +1583,17 @@ async function renderExportJob(jobId: number, logger: FastifyBaseLogger): Promis
 
     const finalPath = path.join(EXPORTS_DIR, `${jobId}.mp4`);
     await fsp.rm(finalPath, { force: true }).catch(() => undefined);
-    await fsp.rename(outputPath, finalPath);
+    try {
+      await fsp.rename(outputPath, finalPath);
+    } catch (err: any) {
+      if (err?.code === 'EXDEV') {
+        // Dedicated temp dir may live on another volume; copy then remove.
+        await fsp.copyFile(outputPath, finalPath);
+        await fsp.rm(outputPath, { force: true }).catch(() => undefined);
+      } else {
+        throw err;
+      }
+    }
 
     const relativePath = path.relative(config.storageRoot, finalPath).split(path.sep).join('/');
     const retentionHours = Math.max(1, config.exportRetentionHours);
@@ -1353,27 +1613,6 @@ async function renderExportJob(jobId: number, logger: FastifyBaseLogger): Promis
     });
 
     logger.info({ jobId, filePath: relativePath, expiresAt }, 'Export job completed');
-  } catch (err) {
-    const details = extractErrorDetails(err);
-    logger.error(
-      {
-        jobId,
-        code: details.code,
-        err,
-        stderr: details.stderr,
-      },
-      'Export job failed',
-    );
-    await prisma.exportJob
-      .update({
-        where: { job_id: jobId },
-        data: {
-          status: 'failed',
-          error_message: `${details.message} (Job #${jobId})`,
-          completed_at: new Date(),
-        },
-      })
-      .catch(() => undefined);
   } finally {
     if (tempDir) {
       await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -1381,43 +1620,77 @@ async function renderExportJob(jobId: number, logger: FastifyBaseLogger): Promis
   }
 }
 
-interface QueuedJob {
-  jobId: number;
-  logger: FastifyBaseLogger;
+function exportQueueId(jobId: number): string {
+  return `export:${jobId}`;
 }
 
-const queue: QueuedJob[] = [];
-let running = 0;
-
-async function processQueue(): Promise<void> {
-  if (running >= Math.max(1, config.exportConcurrency)) return;
-  const next = queue.shift();
-  if (!next) return;
-
-  running += 1;
-  try {
-    await renderExportJob(next.jobId, next.logger);
-  } catch (err) {
-    next.logger.error({ jobId: next.jobId, err }, 'Unexpected error while processing export job');
+/**
+ * Queue an export behind the single global heavy lock. The returned promise is
+ * handled internally so the HTTP request never waits for the render.
+ */
+export function enqueueExportJob(
+  jobId: number,
+  logger: FastifyBaseLogger,
+  estimatedMs = 120_000,
+): void {
+  void Promise.resolve()
+    .then(() =>
+      enqueueHeavyJob({
+        id: exportQueueId(jobId),
+        kind: 'export',
+        label: `Ekspor job #${jobId}`,
+        estimatedMs,
+        run: (ctx) => renderExportJob(jobId, logger, ctx),
+      }),
+    )
+    .catch(async (err) => {
+    const cancelled =
+      err instanceof HeavyQueueCancelledError || err instanceof FfmpegAbortedError;
     await prisma.exportJob
       .update({
-        where: { job_id: next.jobId },
-        data: {
-          status: 'failed',
-          error_message: 'Ekspor gagal karena kesalahan tak terduga. Silakan coba lagi.',
-          completed_at: new Date(),
-        },
+        where: { job_id: jobId },
+        data: cancelled
+          ? {
+              status: 'cancelled',
+              error_message: 'Ekspor dibatalkan dan file sementara sudah dibersihkan.',
+              completed_at: new Date(),
+            }
+          : {
+              status: 'failed',
+              error_message: (() => {
+                if (err instanceof HeavyQueueFullError) {
+                  return err.message;
+                }
+                const details = extractErrorDetails(err);
+                logger.error(
+                  { jobId, code: details.code, err, stderr: details.stderr },
+                  'Export job failed',
+                );
+                return `${details.message} (Job #${jobId})`;
+              })(),
+              completed_at: new Date(),
+            },
       })
       .catch(() => undefined);
-  } finally {
-    running -= 1;
-    void processQueue();
-  }
+  });
 }
 
-export function enqueueExportJob(jobId: number, logger: FastifyBaseLogger): void {
-  queue.push({ jobId, logger });
-  void processQueue();
+/**
+ * Cancel a queued or running export. A running render is stopped (FFmpeg is
+ * killed) and its temp directory is removed by the renderer's finally block.
+ */
+export async function cancelExportJob(jobId: number): Promise<void> {
+  cancelHeavyJob(exportQueueId(jobId));
+  await prisma.exportJob
+    .update({
+      where: { job_id: jobId },
+      data: {
+        status: 'cancelled',
+        error_message: 'Ekspor dibatalkan dan file sementara sudah dibersihkan.',
+        completed_at: new Date(),
+      },
+    })
+    .catch(() => undefined);
 }
 
 let cleanupTimer: NodeJS.Timeout | null = null;
@@ -1425,12 +1698,16 @@ let cleanupRunning = false;
 
 async function cleanupOrphanTempDirs(logger: FastifyBaseLogger): Promise<void> {
   try {
-    const entries = await fsp.readdir(EXPORTS_DIR, { withFileTypes: true });
-    const retentionMs = Math.max(1, config.exportRetentionHours) * 60 * 60 * 1000;
-    const cutoff = Date.now() - retentionMs;
+    const tempRoot = exportTempRoot();
+    const entries = await fsp.readdir(tempRoot, { withFileTypes: true });
+    const ttlMs =
+      Number((config as { exportTempTtlMs?: number }).exportTempTtlMs) > 0
+        ? Number((config as { exportTempTtlMs?: number }).exportTempTtlMs)
+        : 6 * 60 * 60 * 1000;
+    const cutoff = Date.now() - ttlMs;
     for (const entry of entries) {
-      if (!entry.isDirectory() || !entry.name.startsWith('tmp-')) continue;
-      const fullPath = path.join(EXPORTS_DIR, entry.name);
+      if (!entry.isDirectory() || !entry.name.startsWith('job-')) continue;
+      const fullPath = path.join(tempRoot, entry.name);
       try {
         const stat = await fsp.stat(fullPath);
         if (stat.mtimeMs < cutoff) {

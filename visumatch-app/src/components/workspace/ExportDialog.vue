@@ -37,6 +37,7 @@ const fileName = ref('')
 const isStarting = ref(false)
 const isDownloading = ref(false)
 const errorMessage = ref('')
+const noticeMessage = ref('')
 const job = ref(null)
 const history = ref([])
 const isLoadingHistory = ref(false)
@@ -71,6 +72,7 @@ const statusLabel = (status) => {
   if (status === 'rendering') return 'Merender'
   if (status === 'done') return 'Selesai'
   if (status === 'failed') return 'Gagal'
+  if (status === 'cancelled') return 'Dibatalkan'
   return status || 'Tidak diketahui'
 }
 
@@ -78,7 +80,21 @@ const statusClass = (status) => {
   if (status === 'done') return 'border-moss/50 bg-moss/10 text-moss'
   if (status === 'failed') return 'border-signal/50 bg-signal/10 text-signal'
   if (status === 'rendering' || status === 'queued') return 'border-ochre/50 bg-ochre/10 text-ochre'
+  if (status === 'cancelled') return 'border-edge bg-well text-mist'
   return 'border-edge bg-well text-mist'
+}
+
+const queueText = (queue) => {
+  if (!queue || queue.state === 'not_found') return ''
+  const eta = Number(queue.estimated_wait_seconds)
+  const etaText = Number.isFinite(eta) && eta > 0 ? ` · perkiraan ${eta} dtk` : ''
+  if (queue.state === 'queued') {
+    return `Posisi antrean: ${queue.position} dari ${queue.queue_length}${etaText}`
+  }
+  if (queue.state === 'running') {
+    return `Sedang diproses${etaText}`
+  }
+  return ''
 }
 
 const formatDate = (value) => {
@@ -209,7 +225,7 @@ const refreshJob = async (jobId) => {
   try {
     const res = await api.getExportJob(jobId)
     job.value = res.job
-    if (res.job?.status === 'done' || res.job?.status === 'failed') {
+    if (res.job?.status === 'done' || res.job?.status === 'failed' || res.job?.status === 'cancelled') {
       stopPolling()
       loadHistory()
       if (res.job.status === 'done') {
@@ -234,6 +250,7 @@ const handleStart = async () => {
   if (!canSubmit.value || !props.projectId) return
   isStarting.value = true
   errorMessage.value = ''
+  noticeMessage.value = ''
   job.value = null
   try {
     if (props.beforeExport) {
@@ -245,6 +262,10 @@ const handleStart = async () => {
       format: 'mp4',
     })
     job.value = res.job
+    if (res.notice) {
+      noticeMessage.value = res.notice
+      showToast(res.notice, 'info')
+    }
     startPolling(res.jobId)
     await loadHistory()
   } catch (err) {
@@ -275,6 +296,19 @@ const handleDownload = async (target) => {
   }
 }
 
+const handleCancel = async () => {
+  if (!job.value?.job_id) return
+  errorMessage.value = ''
+  try {
+    const res = await api.cancelExport(job.value.job_id)
+    if (res?.job) job.value = res.job
+    showToast('Ekspor dibatalkan', 'info')
+    await loadHistory()
+  } catch (err) {
+    errorMessage.value = err?.message || 'Gagal membatalkan ekspor.'
+  }
+}
+
 const handleUpgrade = () => {
   emit('close')
   router.push('/pricing')
@@ -291,6 +325,7 @@ watch(
     if (isOpen) {
       job.value = null
       errorMessage.value = ''
+      noticeMessage.value = ''
       history.value = []
       credits.value = null
       creditsError.value = ''
@@ -360,6 +395,34 @@ onUnmounted(stopPolling)
           </span>
         </div>
 
+        <div v-if="options.limits" class="rounded-sm border border-edge bg-well p-3 text-xs text-mist">
+          <p class="mb-1.5 font-medium text-ink">Batas server kecil (2 vCPU / 4 GB)</p>
+          <div class="flex flex-wrap gap-x-4 gap-y-1 font-mono">
+            <span>Durasi maks {{ Math.round(options.limits.max_duration_sec / 60) }} mnt</span>
+            <span>Klip maks {{ options.limits.max_clips }}</span>
+            <span>Layer maks {{ options.limits.max_layers }}</span>
+            <span>Teks maks {{ options.limits.max_text_clips }}</span>
+            <span>Resolusi maks {{ options.limits.max_resolution }}</span>
+          </div>
+          <p class="mt-1.5">
+            Proyek ini: {{ Math.ceil(options.project_stats?.duration_sec || 0) }} dtk ·
+            {{ options.project_stats?.clip_count || 0 }} klip ·
+            {{ options.project_stats?.layer_count || 0 }} layer ·
+            {{ options.project_stats?.text_clip_count || 0 }} teks.
+          </p>
+        </div>
+
+        <div
+          v-if="options.warnings?.length"
+          class="flex items-start gap-2 rounded-sm border border-signal/50 bg-signal/10 p-3 text-sm text-signal"
+        >
+          <TriangleAlert class="mt-0.5 h-4 w-4 shrink-0" />
+          <div class="min-w-0 space-y-1">
+            <p class="font-medium">Proyek melebihi batas ekspor server.</p>
+            <p v-for="warning in options.warnings" :key="warning" class="text-xs">{{ warning }}</p>
+          </div>
+        </div>
+
         <div v-if="isFreePlan" class="rounded-sm border border-ochre/40 bg-ochre/10 p-3 text-sm">
           <div class="flex items-start gap-2">
             <Lock class="mt-0.5 h-4 w-4 shrink-0 text-ochre" />
@@ -421,6 +484,11 @@ onUnmounted(stopPolling)
           </div>
         </div>
 
+        <div v-if="noticeMessage" class="flex items-start gap-2 rounded-sm border border-ochre/50 bg-ochre/10 p-3 text-sm text-ochre">
+          <CircleAlert class="mt-0.5 h-4 w-4 shrink-0" />
+          <span class="min-w-0 break-words">{{ noticeMessage }}</span>
+        </div>
+
         <div v-if="errorMessage" class="flex items-start gap-2 rounded-sm border border-signal/50 bg-signal/10 p-3 text-sm text-signal">
           <CircleAlert class="mt-0.5 h-4 w-4 shrink-0" />
           <span class="min-w-0 break-words">{{ errorMessage }}</span>
@@ -438,8 +506,12 @@ onUnmounted(stopPolling)
               :style="{ width: `${progress}%` }"
             ></div>
           </div>
-          <p v-if="job.status === 'queued'" class="text-xs text-mist">Menunggu antrean render. Jangan tutup server.</p>
-          <p v-else-if="job.status === 'rendering'" class="text-xs text-mist">Merender video di server... progres diperbarui otomatis.</p>
+          <p v-if="job.status === 'queued'" class="text-xs text-mist">
+            Menunggu antrean render. {{ queueText(job.queue) || 'Jangan tutup server.' }}
+          </p>
+          <p v-else-if="job.status === 'rendering'" class="text-xs text-mist">
+            Merender video di server... {{ queueText(job.queue) }} Progres diperbarui otomatis.
+          </p>
           <p v-else-if="job.status === 'done'" class="flex items-center gap-1.5 text-xs text-moss">
             <CheckCircle2 class="h-3.5 w-3.5" />
             Ekspor selesai. File siap diunduh.
@@ -447,6 +519,17 @@ onUnmounted(stopPolling)
           <p v-else-if="job.status === 'failed'" class="break-words text-xs text-signal">
             {{ job.error_message || 'Ekspor gagal. Coba lagi atau hubungi admin.' }}
           </p>
+          <p v-else-if="job.status === 'cancelled'" class="text-xs text-mist">
+            Ekspor dibatalkan. File sementara sudah dibersihkan.
+          </p>
+          <button
+            v-if="isBusy"
+            type="button"
+            class="inline-flex h-8 items-center gap-1.5 rounded-chip border border-signal/50 bg-signal/10 px-2.5 text-[11px] font-medium text-signal transition-colors hover:bg-signal/20"
+            @click="handleCancel"
+          >
+            Batalkan ekspor
+          </button>
           <button
             v-if="job.status === 'done' && job.download_available"
             type="button"
