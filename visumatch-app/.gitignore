@@ -27,9 +27,29 @@ coverage
 *.tsbuildinfo
 
 .eslintcache
+
+# Secrets & credentials (never commit)
 .env
 .env.*
 !.env.example
+!.env.*.example
+.secrets*
+*.secrets
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.der
+*.jks
+*.keystore
+*.ovpn
+id_rsa*
+id_ed25519*
+.npmrc
+.pypirc
+.netrc
+.htpasswd
 
 # Cypress
 /cypress/videos/

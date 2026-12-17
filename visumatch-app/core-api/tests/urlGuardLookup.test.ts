@@ -1,16 +1,20 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import https from 'node:https';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import selfsigned from 'selfsigned';
 import { createPinnedLookup, isPrivateIp } from '../src/integrations/broll/urlGuard.js';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const certPath = path.join(here, 'fixtures', 'tls', 'test-cert.pem');
-const keyPath = path.join(here, 'fixtures', 'tls', 'test-key.pem');
-const cert = fs.readFileSync(certPath);
-const key = fs.readFileSync(keyPath);
 const TEST_HOST = 'test.visumatch.local';
+const pems = selfsigned.generate(
+  [{ name: 'commonName', value: TEST_HOST }],
+  {
+    days: 1,
+    keySize: 2048,
+    algorithm: 'sha256',
+    extensions: [{ name: 'subjectAltName', altNames: [{ type: 2, value: TEST_HOST }] }],
+  },
+);
+const cert = Buffer.from(pems.cert);
+const key = Buffer.from(pems.private);
 
 type LookupCallback = (
   err: NodeJS.ErrnoException | null,
